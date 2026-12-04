@@ -1,9 +1,9 @@
 {
-  "$schema": "https://unpkg.com/flare-plugin-sdk@0.1.0-beta.11/skill/flare-plugin/manifest.schema.json",
+  "$schema": "https://unpkg.com/flare-plugin-sdk@0.1.0-beta.13/skill/flare-plugin/manifest.schema.json",
   "schemaVersion": 1,
   "apiVersion": 2,
   "id": "dev.maxlec.tieba",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "defaultLocale": "zh-Hans",
   "name": {
     "key": "plugin.name",
@@ -19,15 +19,30 @@
       "https://wappass.baidu.com"
     ]
   },
+  "settings": {
+    "entry": "settings/index.html",
+    "bridgeVersion": 1
+  },
   "platform": {
     "id": "tieba",
     "name": {
       "key": "platform.name",
       "fallback": "Tieba"
     },
-    "detector": {
-      "priority": 0
-    },
+    "recommendedOrigins": [
+      {
+        "origin": "https://tieba.baidu.com",
+        "name": {
+          "key": "platform.name",
+          "fallback": "Tieba"
+        },
+        "description": {
+          "key": "plugin.description",
+          "fallback": "Read Baidu Tieba forums, threads and replies in Flare"
+        }
+      }
+    ],
+    "allowCustomOrigin": false,
     "loginMethods": [
       {
         "id": "browser",
@@ -42,26 +57,13 @@
             {
               "url": "$accountOrigin/mo/q/newmoindex?need_user=1",
               "cookies": [
-                {
-                  "name": "BDUSS",
-                  "required": false
-                },
-                {
-                  "name": "BDUSS_BFESS",
-                  "required": false
-                },
-                {
-                  "name": "BAIDUID",
-                  "required": false
-                },
-                {
-                  "name": "BAIDUID_BFESS",
-                  "required": false
-                },
-                {
-                  "name": "STOKEN",
-                  "required": false
-                }
+                { "name": "BDUSS", "required": false },
+                { "name": "BDUSS_BFESS", "required": false },
+                { "name": "BAIDUID", "required": false },
+                { "name": "BAIDUID_BFESS", "required": false },
+                { "name": "STOKEN", "required": false },
+                { "name": "BAIDU_WISE_UID", "required": false },
+                { "name": "ab_sr", "required": false }
               ]
             }
           ]
@@ -72,6 +74,35 @@
       "flare.datasource.account-capabilities/v1": {
         "operations": {
           "negotiate": {}
+        }
+      },
+      "flare.datasource.session-challenge/v1": {
+        "operations": {
+          "complete": {}
+        },
+        "challengeProbes": [
+          {
+            "url": "$accountOrigin/mo/q/newmoindex?need_user=1",
+            "cookies": [
+              { "name": "BDUSS", "required": false },
+              { "name": "BDUSS_BFESS", "required": false },
+              { "name": "BAIDUID", "required": false },
+              { "name": "BAIDUID_BFESS", "required": false },
+              { "name": "STOKEN", "required": false },
+              { "name": "BAIDU_WISE_UID", "required": false },
+              { "name": "ab_sr", "required": false }
+            ]
+          }
+        ]
+      },
+      "flare.datasource.timeline-page/v1": {
+        "operations": {
+          "load": {
+            "directions": [
+              "refresh",
+              "older"
+            ]
+          }
         }
       },
       "flare.datasource.timeline/v1": {
@@ -175,7 +206,8 @@
       }
     ],
     "guest": {
-      "enabled": true
+      "enabled": true,
+      "origin": "https://tieba.baidu.com"
     },
     "deepLinks": [
       {

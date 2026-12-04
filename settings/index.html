@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>贴吧阅读设置</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div class="hero-row">
+        <h1 data-i18n="title">贴吧</h1>
+        <button id="themeToggle" type="button" class="icon-chip" aria-label="切换外观"></button>
+      </div>
+      <div class="hero-meta">
+        <span class="badge" data-i18n="readonlyBadge">只读模式</span>
+        <span class="hero-note" data-i18n="subtitle">不含点赞、关注、回帖与发帖，降低账号风控风险</span>
+      </div>
+    </header>
+
+    <section class="section">
+      <h2 class="section-label" data-i18n="sectionFeed">列表过滤</h2>
+      <div class="m3-group">
+        <label class="m3-item m3-switch-row">
+          <span class="m3-item-text">
+            <span class="m3-item-title" data-i18n="hideAdsLabel">过滤推广与广告帖</span>
+            <span class="m3-item-desc" data-i18n="hideAdsHint">跳过推荐与吧内列表中的推广、商业广告和直播卡片</span>
+          </span>
+          <span class="m3-switch">
+            <input id="hideAds" type="checkbox" role="switch">
+            <span class="m3-switch-track" aria-hidden="true"><span class="m3-switch-thumb"></span></span>
+          </span>
+        </label>
+
+        <div class="m3-item m3-field-item">
+          <div class="m3-item-text">
+            <span class="m3-item-title" data-i18n="keywordsLabel">关键词屏蔽</span>
+            <span class="m3-item-desc" data-i18n="keywordsHint">标题或摘要包含任意关键词时自动隐藏，支持换行或逗号分隔</span>
+          </div>
+          <textarea id="blockedKeywords" class="m3-textarea" rows="2" placeholder="例如：广告, 推广"></textarea>
+          <div class="m3-field-footer">
+            <div id="keywordChips" class="chip-row"></div>
+            <button id="saveKeywords" type="button" class="m3-tonal-btn" data-i18n="applyKeywords">应用屏蔽词</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2 class="section-label" data-i18n="sectionDetail">看帖体验</h2>
+      <div class="m3-group">
+        <div class="m3-item m3-field-item">
+          <div class="m3-item-text">
+            <span class="m3-item-title" data-i18n="orderLabel">帖子回复默认排序</span>
+            <span class="m3-item-desc" data-i18n="orderHint">进入帖子详情时优先选中的楼层顺序</span>
+          </div>
+          <div class="m3-segmented" role="radiogroup" aria-label="帖子回复默认排序" data-group="defaultThreadOrder">
+            <button type="button" class="m3-seg-btn" data-value="asc" role="radio" aria-checked="true">
+              <span class="m3-seg-check" aria-hidden="true">✓</span>
+              <span data-i18n="orderAsc">正序</span>
+            </button>
+            <button type="button" class="m3-seg-btn" data-value="desc" role="radio" aria-checked="false">
+              <span class="m3-seg-check" aria-hidden="true">✓</span>
+              <span data-i18n="orderDesc">倒序</span>
+            </button>
+          </div>
+        </div>
+
+        <label class="m3-item m3-switch-row">
+          <span class="m3-item-text">
+            <span class="m3-item-title" data-i18n="originalsLabel">自动拉取相册原图</span>
+            <span class="m3-item-desc" data-i18n="originalsHint">关闭可少发一次相册接口请求，提速并减少触发百度验证</span>
+          </span>
+          <span class="m3-switch">
+            <input id="loadOriginalImages" type="checkbox" role="switch">
+            <span class="m3-switch-track" aria-hidden="true"><span class="m3-switch-thumb"></span></span>
+          </span>
+        </label>
+
+        <label class="m3-item m3-switch-row">
+          <span class="m3-item-text">
+            <span class="m3-item-title" data-i18n="subfloorLabel">显示楼中楼预览</span>
+            <span class="m3-item-desc" data-i18n="subfloorHint">在楼层下方附带最多两条楼中楼回复预览和跳转入口</span>
+          </span>
+          <span class="m3-switch">
+            <input id="showSubfloorPreviews" type="checkbox" role="switch">
+            <span class="m3-switch-track" aria-hidden="true"><span class="m3-switch-thumb"></span></span>
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <div class="footer-actions">
+      <button id="reset" type="button" class="m3-outlined-btn" data-i18n="reset">恢复默认设置</button>
+    </div>
+  </main>
+
+  <div id="snackbar" class="m3-snackbar" role="status" aria-live="polite"></div>
+  <script type="module" src="settings.mjs"></script>
+</body>
+</html>

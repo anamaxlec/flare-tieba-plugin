@@ -152,6 +152,7 @@
   // src/plugin.ts
   var TIEBA_HOST = "tieba.baidu.com";
   var TIEBA_ORIGIN = "https://" + TIEBA_HOST;
+  var WAPPASS_ORIGIN = "https://wappass.baidu.com";
   var LOGIN_URL = "https://wappass.baidu.com/passport/?login&tpl=tb&u=https%3A%2F%2Ftieba.baidu.com%2Fmo%2Fq%2Ffrs%3Fkw%3D%25E6%2595%25B0%25E7%25A0%2581";
   var ACCOUNT_PATH = "/mo/q/newmoindex?need_user=1";
   var CATALOG_PATH = "/mg/o/getForumHome?st=0&pn=0&rn=50&eqid=&refer=";
@@ -160,20 +161,39 @@
   var HOT_TOPIC_PAGE_SIZE = 15;
   var PC_FORUM_SIGN_SALT = "36770b1f34c9bbf2e7d1a99d2b82fa9e";
   var LANGUAGE = ["zh-CN"];
+  var DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36";
   var JSON_HEADERS = {
     Accept: "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9",
     Referer: TIEBA_ORIGIN + "/",
-    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
+    "User-Agent": DEFAULT_USER_AGENT,
     "X-Requested-With": "XMLHttpRequest"
   };
+  var SESSION_COOKIE_NAMES = /* @__PURE__ */ new Set([
+    "BDUSS",
+    "BDUSS_BFESS",
+    "BAIDUID",
+    "BAIDUID_BFESS",
+    "STOKEN",
+    "BAIDU_WISE_UID",
+    "ab_sr"
+  ]);
   var CAPABILITIES = {
     "flare.datasource.account-capabilities/v1": ["negotiate"],
+    "flare.datasource.session-challenge/v1": ["complete"],
+    "flare.datasource.timeline-page/v1": ["load"],
     "flare.datasource.timeline/v1": ["page"],
     "flare.datasource.tab-catalog/v1": ["page"],
     "flare.datasource.post/v1": ["detail", "context", "contextTabs", "contextPage"],
     "flare.datasource.search/v1": ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
     "flare.datasource.profile/v1": ["byId", "byHandle"]
+  };
+  var DEFAULT_OPTIONS = {
+    hideAds: true,
+    defaultThreadOrder: "asc",
+    loadOriginalImages: true,
+    showSubfloorPreviews: true,
+    blockedKeywords: []
   };
   var THREAD_OP_INFO = /* @__PURE__ */ new Map();
   function rememberThreadOp(tid, authorId, level) {
@@ -194,17 +214,6 @@
     }
   }
   defineFlareSocialPlugin({
-    detector: {
-      detect({ origin }) {
-        if (origin.toLowerCase() !== TIEBA_ORIGIN) return { match: "none", canonicalOrigin: origin };
-        return {
-          match: "exact",
-          canonicalOrigin: TIEBA_ORIGIN,
-          software: "Baidu Tieba",
-          instance: { domain: TIEBA_HOST, title: "\u767E\u5EA6\u8D34\u5427" }
-        };
-      }
-    },
     login: {
       browser: {
         begin() {
@@ -216,15 +225,19 @@
           if (!cookies.some(({ name }) => name === "BDUSS" || name === "BDUSS_BFESS")) {
             return { type: "pending" };
           }
-          const profile = await verifiedAccount(context.origin, cookies);
-          if (!profile) return { type: "pending" };
+          const userAgent = sanitizeUserAgent(request.userAgent);
+          const verified = await verifiedAccountWithCookies(context.origin, { cookies, userAgent });
+          if (!verified) return { type: "pending" };
           return {
             type: "success",
             value: {
-              accountId: profile.key.id,
+              accountId: verified.profile.key.id,
               origin: context.origin,
-              credential: { cookies },
-              profile,
+              credential: {
+                cookies: verified.cookies,
+                ...userAgent ? { userAgent } : {}
+              },
+              profile: verified.profile,
               capabilities: CAPABILITIES
             }
           };
@@ -234,8 +247,21 @@
     capabilities: {
       accountCapabilities: {
         async negotiate(_request, context) {
-          if (context.scope === "account") await readCookies(context);
+          if (context.scope === "account") await readSession(context);
           return { capabilities: CAPABILITIES };
+        }
+      },
+      sessionChallenge: {
+        complete: completeSessionChallenge
+      },
+      timelinePage: {
+        async load(request, context) {
+          if (request.pageId === "forum") {
+            const forum = text(request.page.parameters.kw).trim();
+            if (!forum) fail("NotFound", "error.timelineForumMissing", "No forum matches this timeline");
+            return loadForum(forum, request.page, context);
+          }
+          fail("NotFound", "error.timelinePageUnknown", "Unknown Tieba page");
         }
       },
       timeline: {
@@ -276,7 +302,7 @@
         async byId(request, context) {
           const id = request.key.id;
           if (context.accountId === id) {
-            const profile = await verifiedAccount(context.origin, await readCookies(context));
+            const profile = await verifiedAccount(context.origin, await readSession(context));
             if (profile?.key.id === id) return profile;
             fail("AuthenticationRequired", "error.sessionExpired", "Tieba session expired. Please sign in again.");
           }
@@ -309,8 +335,9 @@
               replyTabId: "replies"
             };
           }
+          const options = await readOptions();
           const orderFilter = {
-            defaultOptionId: "asc",
+            defaultOptionId: options.defaultThreadOrder,
             options: [
               { id: "asc", title: { key: "contextFilter.asc", fallback: "Oldest first" } },
               { id: "desc", title: { key: "contextFilter.desc", fallback: "Newest first" } }
@@ -345,15 +372,16 @@
             }));
             return pageRows(items2, page, { batch: batch2, skip: skip2 }, loaded2.nextOffset !== void 0, loaded2.nextOffset);
           }
+          const options = await readOptions();
           const seeLz = request.tabId === "lz";
-          const desc = request.filterId === "desc";
+          const desc = request.filterId === "desc" || !request.filterId && options.defaultThreadOrder === "desc";
           if (desc) {
-            return loadDescendingThreadFloors(ref.tid, page, seeLz, context);
+            return loadDescendingThreadFloors(ref.tid, page, seeLz, context, options);
           }
           const { batch, skip } = pagePosition(page, 0);
           const loaded = await loadFloors(ref.tid, batch, context, seeLz);
           const items = loaded.floors.filter(({ index }) => index !== 1).map(
-            (floor) => floorItem(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, void 0, seeLz), context)
+            (floor) => floorItem(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, void 0, seeLz), context, options.showSubfloorPreviews)
           );
           return pageRows(items, page, { batch, skip }, loaded.nextOffset !== void 0, loaded.nextOffset);
         },
@@ -370,11 +398,12 @@
             const items2 = refresh ? [{ type: "post", post: await loadPostDetail(id, context) }] : [];
             return { items: items2, endReached: true };
           }
+          const options = await readOptions();
           const parent = ref.pid ? { pid: ref.pid, key: id, offset: ref.offset ?? 0 } : void 0;
           const loaded = await (parent ? loadSubfloors(ref.tid, parent.pid, batch, context) : loadFloors(ref.tid, batch, context));
           const items = loaded.floors.filter(({ index }) => parent || index !== 1).map((floor) => {
             const floorId = replyKey(ref.tid, floor.pid, batch, parent);
-            return parent ? { type: "post", post: { ...mapFloor(floor, ref.tid, floorId, parent, void 0, context), replyTo: void 0 } } : floorItem(floor, ref.tid, floorId, context);
+            return parent ? { type: "post", post: { ...mapFloor(floor, ref.tid, floorId, parent, void 0, context), replyTo: void 0 } } : floorItem(floor, ref.tid, floorId, context, options.showSubfloorPreviews);
           });
           const limit = Math.max(1, page.limit);
           const replyLimit = Math.max(0, limit - Number(refresh));
@@ -394,7 +423,7 @@
       }
     }
   });
-  async function loadDescendingThreadFloors(tid, page, seeLz, context) {
+  async function loadDescendingThreadFloors(tid, page, seeLz, context, options = DEFAULT_OPTIONS) {
     let pbOffset;
     let skip = 0;
     let loaded;
@@ -415,63 +444,110 @@
       loaded = await loadFloors(tid, pbOffset, context, seeLz);
     }
     const pageSize = loaded.pageSize ?? 30;
-    const items = [...loaded.floors].reverse().filter(({ index }) => index !== 1).map((floor) => floorItem(floor, tid, replyKey(tid, floor.pid, pbOffset, void 0, seeLz), context));
+    const items = [...loaded.floors].reverse().filter(({ index }) => index !== 1).map((floor) => floorItem(floor, tid, replyKey(tid, floor.pid, pbOffset, void 0, seeLz), context, options.showSubfloorPreviews));
     const hasMore = pbOffset > 0;
     const nextOffset = Math.max(0, pbOffset - pageSize);
     return pageRows(items, page, { batch: pbOffset, skip }, hasMore, nextOffset);
   }
-  async function verifiedAccount(origin, cookies) {
-    const response = await hostRequest(origin + ACCOUNT_PATH, cookies);
+  async function verifiedAccountWithCookies(origin, session) {
+    const response = await hostRequest(origin + ACCOUNT_PATH, session);
     if ([401, 403].includes(response.status)) return void 0;
+    if (await isBaiduSecurityChallenge(response.body)) return void 0;
     requireStatus(response);
+    const mergedCookies = mergeCookieUpdates(session.cookies, parseSetCookieHeaders(response.headers));
     const data = asObject(parseJsonObject(response.body)?.data);
     if (!data) return void 0;
     const user = asObject(data.user) ?? asObject(data.user_info) ?? data;
     if (!isTrue(data.is_login ?? user.is_login)) return void 0;
     const id = numericId(user.uid || user.id || user.user_id || data.uid);
-    if (id && id !== "0") return mapUser(user, id);
-    const catalog = await hostRequest(origin + CATALOG_PATH, cookies);
+    if (id && id !== "0") {
+      const profile2 = mapUser(user, id);
+      return profile2 ? { profile: profile2, cookies: mergedCookies } : void 0;
+    }
+    const catalog = await hostRequest(origin + CATALOG_PATH, { cookies: mergedCookies, userAgent: session.userAgent });
     if (catalog.status !== 200) return void 0;
-    const profile = asObject(asObject(parseJsonObject(catalog.body)?.data)?.user_info);
-    const catalogId = numericId(profile?.id);
-    return isTrue(profile?.is_login) && catalogId && catalogId !== "0" ? mapUser({ ...user, ...profile }, catalogId) : void 0;
+    const finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(catalog.headers));
+    const profileObj = asObject(asObject(parseJsonObject(catalog.body)?.data)?.user_info);
+    const catalogId = numericId(profileObj?.id);
+    if (!isTrue(profileObj?.is_login) || !catalogId || catalogId === "0") return void 0;
+    const profile = mapUser({ ...user, ...profileObj }, catalogId);
+    return profile ? { profile, cookies: finalCookies } : void 0;
+  }
+  async function verifiedAccount(origin, session) {
+    return (await verifiedAccountWithCookies(origin, session))?.profile;
+  }
+  async function completeSessionChallenge(request, context) {
+    const probeUrl = context.origin + ACCOUNT_PATH;
+    const snapshot = await readCredentialSnapshot();
+    const baseObj = asObject(snapshot.value) ?? {};
+    const existingCookies = parseStoredCookies(baseObj.cookies);
+    const incomingCookies = request.cookies.cookies.filter((cookie) => (cookie.sourceUrl === probeUrl || cookie.sourceUrl.startsWith(context.origin + "/")) && cookie.value).map(({ name, value }) => ({ name, value }));
+    const mergedCookies = mergeCookieUpdates(existingCookies, incomingCookies);
+    const userAgent = sanitizeUserAgent(request.userAgent) ?? sanitizeUserAgent(text(baseObj.userAgent));
+    if (!mergedCookies.some(({ name }) => name === "BDUSS" || name === "BDUSS_BFESS")) {
+      return { type: "pending" };
+    }
+    const response = await hostRequest(probeUrl, { cookies: mergedCookies, userAgent });
+    if (response.status === 401) {
+      fail("AuthenticationRequired", "error.sessionExpired", "Tieba session expired. Please sign in again.");
+    }
+    if (response.status === 403 || await isBaiduSecurityChallenge(response.body)) {
+      return { type: "pending" };
+    }
+    if (response.status < 200 || response.status >= 300) {
+      return { type: "pending" };
+    }
+    const data = asObject(parseJsonObject(response.body)?.data);
+    const user = asObject(data?.user) ?? asObject(data?.user_info) ?? data;
+    if (!data || !isTrue(data.is_login ?? user?.is_login)) {
+      fail("AuthenticationRequired", "error.sessionExpired", "Tieba session expired. Please sign in again.");
+    }
+    const finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(response.headers));
+    const nextCredential = {
+      ...baseObj,
+      cookies: finalCookies,
+      ...userAgent ? { userAgent } : {}
+    };
+    await replaceCredentialOptimistic(nextCredential, snapshot.revision);
+    return { type: "completed" };
   }
   async function loadCatalog(page, context) {
-    const cookies = await readCookies(context);
+    const session = await readSession(context);
     if (page.direction === "older") {
       const next = /^followed:(\d+)$/.exec(page.cursor ?? "");
       const batch = positiveInt(next?.[1]);
-      if (!batch || !cookies.length) fail("Validation", "error.followedCursorInvalid", "Followed forums pagination cursor is invalid");
-      const followed = await loadFollowedPage(batch, context, cookies);
+      if (!batch || !session.cookies.length) fail("Validation", "error.followedCursorInvalid", "Followed forums pagination cursor is invalid");
+      const followed = await loadFollowedPage(batch, context, session);
       return forumCatalog(followed.rows, [], followed.next);
     }
     if (page.direction !== "refresh") return { items: [], endReached: true };
     const data = await requestData(CATALOG_PATH, context);
     const recommended = asArray(data.recomm_forum);
-    if (!cookies.length) return forumCatalog([], recommended);
+    if (!session.cookies.length) return forumCatalog([], recommended);
     const homeFollowed = asArray(asObject(data.like_forum)?.list ?? data.like_forum);
-    const guide = await loadForumGuide(context, cookies).catch(() => void 0);
+    const guide = await loadForumGuide(context, session).catch(() => void 0);
     const completeGuide = guide && guide.rows.length < 200 && !guide.hasMore && guide.rows.length >= homeFollowed.length;
     if (completeGuide) return forumCatalog(guide.rows, recommended);
-    const paged = await loadFollowedPage(1, context, cookies).catch(() => void 0);
+    const paged = await loadFollowedPage(1, context, session).catch(() => void 0);
     if (paged && (paged.rows.length || paged.next)) return forumCatalog(paged.rows, recommended, paged.next);
     return forumCatalog(guide?.rows.length ? guide.rows : homeFollowed, recommended);
   }
-  async function loadForumGuide(context, cookies) {
-    const response = await hostRequest(context.origin + FORUM_GUIDE_PATH, cookies, false, {
+  async function loadForumGuide(context, session) {
+    const response = await hostRequest(context.origin + FORUM_GUIDE_PATH, session, false, {
       method: "POST",
       headers: { "Subapp-Type": "hybrid" },
       body: { type: "form", values: { sort_type: "3", call_from: "3" } }
     });
-    requireStatus(response);
+    await syncResponseCookies(response.headers, context);
+    requireStatus(response, context, context.origin + FORUM_GUIDE_PATH);
     const root = parseJsonObject(response.body);
     if (Number(root?.error_code) !== 0 || !Array.isArray(root?.like_forum)) {
       fail("InvalidResponse", "error.followedListMissing", "Tieba did not return your followed forums");
     }
     return { rows: root.like_forum, hasMore: isTrue(root.like_forum_has_more) };
   }
-  async function loadFollowedPage(batch, context, cookies) {
-    const profile = await verifiedAccount(context.origin, cookies);
+  async function loadFollowedPage(batch, context, session) {
+    const profile = await verifiedAccount(context.origin, session);
     const portrait = profile?.avatarUrl?.match(/\/([\w.-]+)(?:[?#]|$)/)?.[1];
     if (!profile || profile.key.id !== context.accountId || !portrait) {
       fail("AuthenticationRequired", "error.followedAuthRequired", "Please sign in to Tieba to view your full followed forums list");
@@ -485,8 +561,10 @@
     };
     const parts = Object.entries(query).map(([name, value]) => name + "=" + value);
     const sign = md5Ascii(parts.join("") + PC_FORUM_SIGN_SALT);
-    const response = await hostRequest(context.origin + "/c/f/pc/myForumList?" + parts.join("&") + "&sign=" + sign, cookies);
-    requireStatus(response);
+    const url = context.origin + "/c/f/pc/myForumList?" + parts.join("&") + "&sign=" + sign;
+    const response = await hostRequest(url, session);
+    await syncResponseCookies(response.headers, context);
+    requireStatus(response, context, url);
     const root = parseJsonObject(response.body);
     const data = asObject(root?.data);
     if (Number(root?.error_code) !== 0 || !data || !Array.isArray(data.like)) {
@@ -541,6 +619,7 @@
   }
   async function hotTopics(context) {
     const chinese = isChineseLocale(context);
+    const options = await readOptions();
     const data = await requestData("/hottopic/browse/topicList", context);
     const entries = asArray(asObject(data.bang_topic)?.topic_list);
     return entries.flatMap((value) => {
@@ -551,6 +630,7 @@
       const url = hotTopicUrl(id, title);
       const picture = httpsUrl(text(topic.topic_pic));
       const summary = decodeEntities(text(topic.topic_desc ?? topic.abstract)).trim();
+      if (matchesBlockedKeyword(title + " " + summary, options.blockedKeywords)) return [];
       const parsedTime = isoFromEpoch(topic.create_time ?? topic.update_time);
       const createdAt = parsedTime ?? postTime();
       if (parsedTime) rememberHotTopicTime(id, parsedTime);
@@ -642,9 +722,10 @@
     return { items, olderCursor, endReached: olderCursor === void 0 };
   }
   async function recommendedPosts(batch, context) {
+    const options = await readOptions();
     const data = await requestData("/mo/q/recommend?pn=" + batch, context);
     const rows = [...asArray(data.hot_thread_list), ...asArray(data.video_thread_list)];
-    return { items: mapThreads(rows, void 0, context), hasMore: rows.length > 0 };
+    return { items: mapThreads(rows, void 0, context, true, options), hasMore: rows.length > 0 };
   }
   async function loadRecommendations(page, context) {
     const position = pagePosition(page);
@@ -652,6 +733,7 @@
     return pageRows(items.map(threadPost), page, position, hasMore);
   }
   async function loadForum(forum, page, context) {
+    const options = await readOptions();
     const position = pagePosition(page, 0);
     const path = "/mo/q/frs?kw=" + encodeURIComponent(forum) + "&pn=" + position.batch;
     const response = await requestSite(path, context, true);
@@ -668,43 +750,61 @@
     const offset = numberOrUndefined(info?.offset) ?? position.batch;
     const next = offset + size;
     const hasMore = list.length > 0 && next < (positiveInt(info?.total_page) ?? 1) * size && next > position.batch;
-    return pageRows(mapThreads(list, forum, context, false).map(threadPost), page, position, hasMore, next);
+    return pageRows(mapThreads(list, forum, context, false, options).map(threadPost), page, position, hasMore, next);
   }
   async function loadPostSearch({ query, page }, context) {
     const word = query.trim();
     if (!word) return { items: [], endReached: true };
+    const options = await readOptions();
     const position = pagePosition(page);
     const chinese = isChineseLocale(context);
     const suffix = "?word=" + encodeURIComponent(word) + "&pn=" + position.batch;
     const data = await requestData("/mo/q/search/thread" + suffix, context);
-    const posts = mapThreads(asArray(data.post_list), void 0, context).map(threadPost);
+    const posts = mapThreads(asArray(data.post_list), void 0, context, true, options).map(threadPost);
     if (position.batch === 1) {
       const forums = await requestData("/mo/q/search/forum" + suffix, context).catch(() => void 0);
-      const forum = asObject(forums?.exactMatch);
-      const name = decodeEntities(text(forum?.forum_name)).trim();
-      if (name) {
-        const image = httpsUrl(text(forum?.avatar));
-        const intro = decodeEntities(text(forum?.intro ?? forum?.slogan)).trim();
-        const concerns = text(forum?.concern_num).trim();
-        const totalPosts = text(forum?.post_num).trim();
+      const matchedForums = [];
+      const seenNames = /* @__PURE__ */ new Set();
+      for (const candidate of [forums?.exactMatch, ...asArray(forums?.fuzzyMatch)]) {
+        const forum = asObject(candidate);
+        const name = decodeEntities(text(forum?.forum_name)).trim();
+        if (!forum || !name || seenNames.has(name)) continue;
+        seenNames.add(name);
+        matchedForums.push(forum);
+        if (matchedForums.length === 3) break;
+      }
+      const forumCards = matchedForums.map((forum) => {
+        const name = decodeEntities(text(forum.forum_name)).trim();
+        const image = httpsUrl(text(forum.avatar));
+        const intro = decodeEntities(text(forum.intro ?? forum.slogan)).trim();
+        const concerns = text(forum.concern_num).trim();
+        const totalPosts = text(forum.post_num).trim();
         const stats = [
           concerns ? chinese ? "\u5173\u6CE8 " + concerns : concerns + " followers" : "",
           totalPosts ? chinese ? "\u5E16\u5B50 " + totalPosts : totalPosts + " posts" : ""
         ].filter(Boolean).join(" \xB7 ");
         const descriptionText = [stats, intro].filter(Boolean).join("\n");
-        posts.unshift({
+        const title = name + "\u5427";
+        return {
           type: "feed",
           feed: {
             url: TIEBA_ORIGIN + "/mo/q/frs?kw=" + encodeURIComponent(name),
-            title: name + "\u5427",
+            title,
             description: descriptionText ? { format: "plain", value: descriptionText } : void 0,
-            createdAt: postTime(forum?.create_time),
+            createdAt: postTime(forum.create_time),
             source: { name: chinese ? "\u767E\u5EA6\u8D34\u5427" : "Baidu Tieba" },
+            target: {
+              type: "timelinePage",
+              pageId: "forum",
+              title: { value: title },
+              parameters: { kw: name }
+            },
             media: image ? { id: "forum-" + name, type: "image", url: image } : void 0,
             sourceLanguages: LANGUAGE
           }
-        });
-      }
+        };
+      });
+      if (forumCards.length) posts.unshift(...forumCards);
     }
     return pageRows(posts, page, position, isTrue(data.has_more));
   }
@@ -739,18 +839,26 @@
     if (!matched) fail("NotFound", "error.userNotFound", "Tieba user not found");
     return matched.profile;
   }
-  function mapThreads(rows, forum, context, showChannel = true) {
+  function isAdThread(thread) {
+    if (isTrue(thread.is_ad) || isTrue(thread.is_livepost) || isTrue(thread.is_game)) return true;
+    if (positiveInt(thread.ad_type) !== void 0) return true;
+    if (asObject(thread.ala_info) || asObject(thread.business_account_info)) return true;
+    return false;
+  }
+  function mapThreads(rows, forum, context, showChannel = true, options = DEFAULT_OPTIONS) {
     const chinese = isChineseLocale(context);
     const posts = /* @__PURE__ */ new Map();
     for (const value of rows) {
       const thread = asObject(value);
       const tid = numericId(thread?.tid ?? thread?.id);
       if (!thread || !tid || posts.has(tid)) continue;
+      if (options.hideAds && isAdThread(thread)) continue;
       const title = decodeEntities(text(thread.title ?? thread.thread_title)).trim();
       const excerpt = thread.abstract ?? thread.thread_abstract ?? thread.content;
       const summary = decodeEntities(
         text(excerpt) || asArray(excerpt).map((part) => text(asObject(part)?.text)).join("")
       ).trim();
+      if (matchesBlockedKeyword(title + " " + summary, options.blockedKeywords)) continue;
       const forumInfo = asObject(thread.forum_info);
       const forumName = decodeEntities(forum ?? text(thread.forum_name ?? thread.fname ?? forumInfo?.name)).trim();
       const media = threadMedia(thread, tid);
@@ -890,6 +998,7 @@
     return floor;
   }
   async function mapMainPost(floor, tid, id, forum, repliesCount, favouritesCount, context) {
+    const options = await readOptions();
     const post = mapFloor(floor, tid, id, void 0, forum, context);
     if (repliesCount !== void 0) post.repliesCount = repliesCount;
     const likes = favouritesCount ?? floor.favouritesCount;
@@ -897,7 +1006,7 @@
       post.favouritesCount = likes;
       post.actions = [{ action: "Favourite", enabled: false, count: likes }];
     }
-    if (floor.media.some(({ type }) => type === "image" || type === "gif")) {
+    if (options.loadOriginalImages && floor.media.some(({ type }) => type === "image" || type === "gif")) {
       const originals = await loadOriginalImages(tid, floor.pid, context).catch(() => []);
       if (originals.length) post.media = [...originals, ...floor.media.filter(({ type }) => type === "video")];
     }
@@ -907,7 +1016,7 @@
     const path = "/mo/q/pb?kz=" + tid + "&pn=" + offset + (seeLz ? "&see_lz=1" : "");
     if (offset === 0) {
       const html = (await requestSite(path, context, true)).body;
-      const floors2 = parseFloors(html);
+      const floors2 = await parseFloorsAsync(html);
       if (!floors2.length) {
         fail("NotFound", "error.threadUnavailable", "This thread has been deleted, restricted, or is temporarily unavailable");
       }
@@ -930,7 +1039,7 @@
     }
     const data = await requestData(path + "&is_ajax=1", context);
     const info = asObject(data.page);
-    const floors = parseFloors(text(data.html));
+    const floors = await parseFloorsAsync(text(data.html));
     applyThreadOpInfo(tid, floors);
     return {
       floors,
@@ -946,7 +1055,7 @@
     const info = asObject(data.page);
     const current = positiveInt(info?.current_page) ?? 1;
     const total = positiveInt(info?.total_page) ?? 1;
-    const floors = parseFloors(text(data.floor_html), true);
+    const floors = await parseFloorsAsync(text(data.floor_html), true);
     applyThreadOpInfo(tid, floors);
     return {
       floors,
@@ -977,6 +1086,76 @@
     const total = positiveInt(page?.total_page) ?? 1;
     const next = current * (positiveInt(page?.page_size) ?? 30);
     return current < total && next > requested ? next : void 0;
+  }
+  async function parseFloorsAsync(html, nested = false, allowMissingPid = false) {
+    if (typeof flare?.html?.query === "function" && html.trim()) {
+      try {
+        const selector = nested ? "li.j_list_item_floor" : "li.j_post_list_item";
+        const rows = await flare.html.query({
+          html,
+          baseUrl: TIEBA_ORIGIN,
+          selector,
+          limit: 200,
+          fields: {
+            dataInfo: { extract: "attr", name: "data-info" },
+            pidAttr: { extract: "attr", name: "pid" },
+            tidAttr: { extract: "attr", name: "tid" },
+            fnAttr: { extract: "attr", name: "fn" },
+            contentHtml: { selector: nested ? "span.floor_content" : "div.content", extract: "html" },
+            title: { selector: "div.post_title_embed", extract: "text" },
+            time: { selector: "span.list_item_time", extract: "text" },
+            level: { selector: "span.level", extract: "text" },
+            hasLzIcon: { selector: ".j_floor_lz, .floor_lz_icon", extract: "exists" },
+            isBawu: { selector: ".bawu_manager", extract: "exists" },
+            userName: { selector: "a.user_name", extract: "text" },
+            panelCount: { selector: "div.j_floor_panel", extract: "attr", name: "data-list-count" },
+            panelHtml: { selector: "div.j_floor_panel", extract: "html" }
+          }
+        });
+        if (Array.isArray(rows)) {
+          const floors = [];
+          for (let index = 0; index < rows.length; index += 1) {
+            const row = asObject(rows[index]);
+            if (!row) continue;
+            const info = parseJsonObject(text(row.dataInfo));
+            const pid = numericId(info?.pid ?? text(nested ? row.pidAttr : row.tidAttr)) ?? (nested && allowMissingPid ? "preview-" + index : void 0);
+            if (!pid) continue;
+            const content = text(row.contentHtml);
+            const media = floorMedia(content, pid);
+            const userNameText = nested ? text(row.userName).trim().replace(/[:：]$/, "") : "";
+            const author = mapUser({
+              name: info?.un || (nested ? userNameText : void 0),
+              name_show: info?.name_show ?? (userNameText || void 0),
+              portrait: info?.portrait
+            });
+            const floorNum = positiveInt(info?.floor_num ?? text(row.fnAttr)) ?? 0;
+            const levelDigits = /^\d+$/.exec(text(row.level).trim())?.[0];
+            const isLz = !nested && floorNum === 1 || row.hasLzIcon === true;
+            const isBawu = row.isBawu === true;
+            const repliesCount = nested ? void 0 : numberOrUndefined(text(row.panelCount));
+            const panelHtml = !nested && repliesCount && repliesCount > 0 ? text(row.panelHtml) : "";
+            const subfloorPreviews = panelHtml ? (await parseFloorsAsync(panelHtml, true, true)).slice(0, 2) : void 0;
+            floors.push({
+              pid,
+              index: floorNum,
+              author,
+              title: text(row.title).trim(),
+              content: displayFloorContent(content),
+              time: text(row.time).trim(),
+              media,
+              repliesCount,
+              level: levelDigits,
+              isLz,
+              isBawu,
+              subfloorPreviews: subfloorPreviews?.length ? subfloorPreviews : void 0
+            });
+          }
+          return floors;
+        }
+      } catch {
+      }
+    }
+    return parseFloors(html, nested, allowMissingPid);
   }
   function parseFloors(html, nested = false, allowMissingPid = false) {
     const className = nested ? "j_list_item_floor" : "j_post_list_item";
@@ -1021,10 +1200,10 @@
     }
     return floors;
   }
-  function floorItem(floor, tid, id, context) {
+  function floorItem(floor, tid, id, context, showSubfloorPreviews = true) {
     const post = { ...mapFloor(floor, tid, id, void 0, void 0, context), replyTo: void 0 };
     const count = floor.repliesCount;
-    if (!post.target || !count) return { type: "post", post };
+    if (!showSubfloorPreviews || !post.target || !count) return { type: "post", post };
     const chinese = isChineseLocale(context);
     const lines = (floor.subfloorPreviews ?? []).map((sub) => {
       const name = sub.author?.displayName || sub.author?.handle || (chinese ? "\u8D34\u5427\u7528\u6237" : "Tieba user");
@@ -1217,8 +1396,13 @@
     return httpsUrl(portrait) ?? (/^[\w.-]+(?:\?t=\d+)?$/.test(portrait) ? "https://himg.bdimg.com/sys/portrait/item/" + portrait : void 0);
   }
   async function requestSite(path, context, html = false) {
-    const response = await hostRequest(context.origin + path, await readCookies(context), html);
-    requireStatus(response);
+    const url = context.origin + path;
+    const response = await hostRequest(url, await readSession(context), html);
+    await syncResponseCookies(response.headers, context);
+    requireStatus(response, context, url);
+    if (await isBaiduSecurityChallenge(response.body)) {
+      throwSecurityChallenge(response, context, url);
+    }
     return response;
   }
   async function requestData(path, context) {
@@ -1237,24 +1421,164 @@
     if (!data) fail("InvalidResponse", "error.incompleteData", "Tieba returned incomplete data");
     return data;
   }
-  async function readCookies(context) {
-    if (context.scope !== "account" || !context.credentialAvailable) return [];
-    const credential = asObject(await flare.credential.read());
-    return asArray(credential?.cookies).flatMap((entry) => {
+  function sanitizeUserAgent(value) {
+    const clean = (value ?? "").trim();
+    if (!clean || clean.length > 1024 || /[\u0000-\u001f\u007f]/.test(clean)) return void 0;
+    return clean;
+  }
+  function parseStoredCookies(value) {
+    return asArray(value).flatMap((entry) => {
       const cookie = asObject(entry);
       const name = text(cookie?.name);
-      const value = text(cookie?.value);
-      return name && value ? [{ name, value }] : [];
+      const cookieVal = text(cookie?.value);
+      return name && cookieVal ? [{ name, value: cookieVal }] : [];
     });
   }
-  async function hostRequest(url, cookies, html = false, options) {
+  function parseSetCookieHeaders(headers) {
+    const updates = [];
+    for (const [headerName, values] of Object.entries(headers)) {
+      if (headerName.toLowerCase() !== "set-cookie") continue;
+      for (const raw of values) {
+        const pair = raw.split(";", 1)[0];
+        const eq = pair.indexOf("=");
+        if (eq <= 0) continue;
+        const name = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1).trim();
+        if (!SESSION_COOKIE_NAMES.has(name) || !value) continue;
+        updates.push({ name, value });
+      }
+    }
+    return updates;
+  }
+  function mergeCookieUpdates(existing, updates) {
+    if (!updates.length) return existing;
+    const map = /* @__PURE__ */ new Map();
+    for (const cookie of existing) map.set(cookie.name, cookie.value);
+    for (const cookie of updates) map.set(cookie.name, cookie.value);
+    return [...map.entries()].map(([name, value]) => ({ name, value }));
+  }
+  async function readCredentialSnapshot() {
+    try {
+      const snapshot = await flare.credential.read({ withRevision: true });
+      if (snapshot && typeof snapshot === "object" && "value" in snapshot && typeof snapshot.revision === "string") {
+        return snapshot;
+      }
+      return { value: snapshot };
+    } catch {
+      return { value: await flare.credential.read() };
+    }
+  }
+  async function replaceCredentialOptimistic(value, revision) {
+    if (revision) {
+      const replaced = await flare.credential.replace(value, { expectedRevision: revision });
+      if (replaced) return;
+      const latest = await readCredentialSnapshot();
+      if (latest.revision) {
+        await flare.credential.replace(value, { expectedRevision: latest.revision });
+        return;
+      }
+    }
+    await flare.credential.replace(value);
+  }
+  async function syncResponseCookies(headers, context) {
+    if (context.scope !== "account" || !context.credentialAvailable) return;
+    const updates = parseSetCookieHeaders(headers);
+    if (!updates.length) return;
+    try {
+      const snapshot = await readCredentialSnapshot();
+      const stored = asObject(snapshot.value);
+      if (!stored) return;
+      const existing = parseStoredCookies(stored.cookies);
+      const existingMap = new Map(existing.map((c) => [c.name, c.value]));
+      const changed = updates.some((u) => existingMap.get(u.name) !== u.value);
+      if (!changed) return;
+      const next = {
+        ...stored,
+        cookies: mergeCookieUpdates(existing, updates)
+      };
+      if (snapshot.revision) {
+        await flare.credential.replace(next, { expectedRevision: snapshot.revision });
+      } else {
+        await flare.credential.replace(next);
+      }
+    } catch {
+    }
+  }
+  async function readSession(context) {
+    if (context.scope !== "account" || !context.credentialAvailable) return { cookies: [] };
+    const credential = asObject(await flare.credential.read());
+    return {
+      cookies: parseStoredCookies(credential?.cookies),
+      userAgent: sanitizeUserAgent(text(credential?.userAgent))
+    };
+  }
+  async function readOptions() {
+    if (typeof flare?.storage?.open !== "function") return DEFAULT_OPTIONS;
+    try {
+      const snapshot = await flare.storage.open("options").read();
+      const values = asObject(snapshot?.values) ?? {};
+      const rawKeywords = text(values.blockedKeywords);
+      const blockedKeywords = rawKeywords.split(/[\r\n,，]+/).map((item) => item.trim().toLowerCase()).filter(Boolean).slice(0, 64);
+      return {
+        hideAds: typeof values.hideAds === "boolean" ? values.hideAds : DEFAULT_OPTIONS.hideAds,
+        defaultThreadOrder: values.defaultThreadOrder === "desc" ? "desc" : "asc",
+        loadOriginalImages: typeof values.loadOriginalImages === "boolean" ? values.loadOriginalImages : DEFAULT_OPTIONS.loadOriginalImages,
+        showSubfloorPreviews: typeof values.showSubfloorPreviews === "boolean" ? values.showSubfloorPreviews : DEFAULT_OPTIONS.showSubfloorPreviews,
+        blockedKeywords
+      };
+    } catch {
+      return DEFAULT_OPTIONS;
+    }
+  }
+  function matchesBlockedKeyword(source, keywords) {
+    if (!keywords.length) return false;
+    const lowered = source.toLowerCase();
+    return keywords.some((keyword) => lowered.includes(keyword));
+  }
+  async function isBaiduSecurityChallenge(body) {
+    if (!body || !body.includes("<")) return false;
+    if (/百度安全验证|wappass\.baidu\.com\/static\/captcha|seccaptcha/i.test(body)) {
+      return true;
+    }
+    if (typeof flare?.html?.extract === "function" && /<title\b/i.test(body)) {
+      try {
+        const extracted = await flare.html.extract({
+          html: body.slice(0, 8192),
+          spec: { title: { selector: "title", extract: "text" } }
+        });
+        if (/安全验证|captcha/i.test(text(extracted?.title))) return true;
+      } catch {
+      }
+    }
+    return false;
+  }
+  function approvedChallengeUrl(raw, origin) {
+    const trimmed = (raw ?? "").trim().split("#")[0];
+    if (trimmed && !/[\s\u0000-\u001f\u007f]/.test(trimmed) && (trimmed === origin || trimmed.startsWith(origin + "/") || trimmed === WAPPASS_ORIGIN || trimmed.startsWith(WAPPASS_ORIGIN + "/"))) {
+      return trimmed;
+    }
+    return origin + ACCOUNT_PATH;
+  }
+  function throwSecurityChallenge(response, context, requestUrl) {
+    if (context?.scope === "account") {
+      const challengeUrl = approvedChallengeUrl(response.redirectUrl || response.url || requestUrl, context.origin);
+      throw flare.error({
+        code: "ChallengeRequired",
+        message: { key: "error.challengeRequired", fallback: "Complete Baidu security verification to continue reading Tieba" },
+        challenge: { url: challengeUrl }
+      });
+    }
+    fail("Remote", "error.securityVerification", "Request blocked by Baidu security verification. Please try again later.");
+  }
+  async function hostRequest(url, session, html = false, options) {
     try {
       return await flare.http.request({
         ...options,
         url,
-        cookies,
+        cookies: session.cookies,
         headers: {
           ...JSON_HEADERS,
+          "User-Agent": session.userAgent || DEFAULT_USER_AGENT,
           ...html ? { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" } : {},
           ...options?.headers
         }
@@ -1280,12 +1604,12 @@
     const delta = Math.ceil((targetMs - Date.now()) / 1e3);
     return delta > 0 ? Math.min(delta, 3600) : void 0;
   }
-  function requireStatus(response) {
+  function requireStatus(response, context, requestUrl) {
     if (response.status === 401) {
       fail("AuthenticationRequired", "error.reloginRequired", "Please sign in to Tieba again");
     }
     if (response.status === 403) {
-      fail("Remote", "error.securityVerification", "Request blocked by Baidu security verification. Please try again later.");
+      throwSecurityChallenge(response, context, requestUrl);
     }
     if (response.status === 404) {
       fail("NotFound", "error.pageNotFound", "Tieba page not found");

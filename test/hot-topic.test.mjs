@@ -3,20 +3,55 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
-function loadTiebaPlugin(requestImpl) {
+function loadTiebaPlugin(requestImpl, extras = {}) {
   let plugin;
-  runInNewContext(readFileSync(new URL("../plugin.js", import.meta.url), "utf8"), {
-    defineFlareSocialPlugin(value) { plugin = value; },
-    flare: {
-      error: (error) => {
-        const message = error.message?.fallback ?? error.message?.value ?? error.code;
-        return Object.assign(new Error(message), error);
-      },
-      http: {
-        request: requestImpl,
+  const storageBuckets = new Map();
+  let storageRev = 1;
+  let credValue = extras.credential ?? { cookies: [] };
+  let credRev = "rev-1";
+  const flareObj = {
+    error: (error) => {
+      const message = error.message?.fallback ?? error.message?.value ?? error.code;
+      return Object.assign(new Error(message), error);
+    },
+    http: {
+      request: requestImpl,
+    },
+    storage: {
+      open(namespace) {
+        return {
+          async read() {
+            const values = Object.fromEntries(storageBuckets.get(namespace) ?? new Map());
+            return { values, revision: "srev-" + storageRev };
+          },
+          async write({ set, remove }) {
+            const bucket = storageBuckets.get(namespace) ?? new Map();
+            if (set) for (const [k, v] of Object.entries(set)) bucket.set(k, v);
+            if (remove) for (const k of remove) bucket.delete(k);
+            storageBuckets.set(namespace, bucket);
+            storageRev += 1;
+            return { revision: "srev-" + storageRev };
+          },
+        };
       },
     },
+    credential: {
+      read: async (opts) => (opts?.withRevision ? { value: structuredClone(credValue), revision: credRev } : structuredClone(credValue)),
+      replace: async (value, opts) => {
+        if (opts?.expectedRevision && opts.expectedRevision !== credRev) return false;
+        credValue = structuredClone(value);
+        credRev = "rev-" + (Number(credRev.split("-")[1]) + 1);
+        return true;
+      },
+    },
+    ...(extras.html ? { html: extras.html } : {}),
+  };
+  runInNewContext(readFileSync(new URL("../plugin.js", import.meta.url), "utf8"), {
+    defineFlareSocialPlugin(value) { plugin = value; },
+    flare: flareObj,
   });
+  plugin.__flare = flareObj;
+  plugin.__getCredential = () => credValue;
   return plugin;
 }
 
@@ -602,4 +637,179 @@ test("post contextTabs and contextPage support OP-only, descending order, inline
   // Hot topic contextPage excludes root topic post (already shown via post.detail).
   const hotTabs = await post.contextTabs({ key: { id: "hot:123", host: "tieba.baidu.com" } }, context);
   assert.deepEqual(Array.from(hotTabs.tabs, (t) => t.id), ["threads"]);
+});
+
+test("v2 read-only manifest, timelinePage forum browsing, sessionChallenge, UA/Set-Cookie sync, and settings", async () => {
+  const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  // C1: Strictly read-only manifest
+  assert.equal(manifest.platform.capabilities["flare.datasource.compose/v1"], undefined);
+  assert.equal(manifest.platform.capabilities["flare.datasource.relation/v1"], undefined);
+  assert.equal(manifest.platform.capabilities["flare.datasource.post/v1"].operations.mutate, undefined);
+  assert.equal(manifest.platform.allowCustomOrigin, false);
+  assert.equal(manifest.platform.recommendedOrigins[0].origin, "https://tieba.baidu.com");
+  assert.equal(manifest.platform.guest.origin, "https://tieba.baidu.com");
+  assert.equal(manifest.settings.entry, "settings/index.html");
+
+  const origin = "https://tieba.baidu.com";
+  const accountContext = { scope: "account", origin, accountId: "12345", locale: "zh-Hans", credentialAvailable: true };
+  let blocked = true;
+  let seenUa = "";
+  let albumRequests = 0;
+
+  const frsThreads = [
+    { tid: 501, title: "推广广告贴", is_ad: 1, reply_num: 1, create_time: 1700000000 },
+    { tid: 502, title: "包含屏蔽词的帖子", reply_num: 2, create_time: 1700000010 },
+    { tid: 503, title: "正常数码讨论", reply_num: 10, create_time: 1700000020 },
+  ];
+
+  const plugin = loadTiebaPlugin(
+    async (req) => {
+      seenUa = req.headers["User-Agent"] || "";
+      const { pathname } = new URL(req.url);
+      if (pathname === "/mo/q/search/thread") {
+        return {
+          status: 200,
+          headers: { "set-cookie": ["STOKEN=rotated-stoken; Path=/"] },
+          body: JSON.stringify({ no: 0, data: { post_list: [], has_more: 0 } }),
+        };
+      }
+      if (pathname === "/mo/q/search/forum") {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            no: 0,
+            data: {
+              exactMatch: { forum_name: "数码", intro: "数码讨论" },
+              fuzzyMatch: [{ forum_name: "图拉丁", intro: "硬件" }],
+            },
+          }),
+        };
+      }
+      if (pathname === "/mo/q/frs") {
+        if (blocked) {
+          return {
+            status: 200,
+            url: req.url,
+            headers: {},
+            body: "<!DOCTYPE html><html><head><title>百度安全验证</title></head><body>请完成验证</body></html>",
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          body: `<script>var x = {thread_list: ${JSON.stringify(frsThreads)}, page: {"req_num":30,"page_size":30,"offset":0,"total_page":1}};</script>`,
+        };
+      }
+      if (pathname === "/mo/q/newmoindex") {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ no: 0, data: { is_login: 1, uid: 12345, user_name: "tester" } }),
+        };
+      }
+      if (pathname === "/mo/q/pb") {
+        return {
+          status: 200,
+          headers: {},
+          body: `<li class="j_post_list_item" data-info='{"pid":8001,"floor_num":1}'><div class="content">主楼<img src="https://tiebapic.baidu.com/a.jpg"></div></li>`,
+        };
+      }
+      if (pathname === "/photo/bw/picture/guide") {
+        albumRequests += 1;
+        return { status: 200, headers: {}, body: JSON.stringify({ no: 0, data: { pic_list: {} } }) };
+      }
+      throw new Error("Unexpected URL: " + req.url);
+    },
+    {
+      credential: {
+        cookies: [{ name: "BDUSS", value: "bduss-val" }],
+        userAgent: "Mozilla/5.0 StoredWebViewUA",
+      },
+      html: {
+        extract: async ({ html }) => ({ title: html.includes("百度安全验证") ? "百度安全验证" : "" }),
+        query: async () => ([{
+          dataInfo: JSON.stringify({ pid: 8001, floor_num: 1, un: "op", name_show: "楼主" }),
+          pidAttr: "",
+          tidAttr: "",
+          fnAttr: "",
+          contentHtml: '主楼<img src="https://tiebapic.baidu.com/a.jpg">',
+          title: "原生解析标题",
+          time: "刚刚",
+          level: "9",
+          hasLzIcon: true,
+          isBawu: false,
+          userName: "",
+          panelCount: "",
+          panelHtml: "",
+        }]),
+      },
+    },
+  );
+
+  // Search returns forum cards with in-app timelinePage targets
+  const search = await plugin.capabilities.search.posts(
+    { query: "数码", page: { direction: "refresh", limit: 10, parameters: {} } },
+    accountContext,
+  );
+  assert.equal(seenUa, "Mozilla/5.0 StoredWebViewUA");
+  assert.ok(plugin.__getCredential().cookies.some((c) => c.name === "STOKEN" && c.value === "rotated-stoken"));
+  assert.equal(search.items.length, 2);
+  assert.equal(search.items[0].feed.target.type, "timelinePage");
+  assert.equal(search.items[0].feed.target.pageId, "forum");
+  assert.equal(search.items[0].feed.target.parameters.kw, "数码");
+  assert.equal(search.items[1].feed.target.parameters.kw, "图拉丁");
+
+  // Baidu security verification page triggers ChallengeRequired in account scope
+  await assert.rejects(
+    () => plugin.capabilities.timelinePage.load(
+      { pageId: "forum", page: { direction: "refresh", limit: 20, parameters: { kw: "数码" } } },
+      accountContext,
+    ),
+    (err) => err.code === "ChallengeRequired" && err.challenge?.url.startsWith("https://tieba.baidu.com/"),
+  );
+
+  // Completing challenge merges cookies + UA and restores access
+  blocked = false;
+  const completed = await plugin.capabilities.sessionChallenge.complete(
+    {
+      challengeUrl: "https://tieba.baidu.com/mo/q/frs?kw=%E6%95%B0%E7%A0%81",
+      userAgent: "Mozilla/5.0 VerifiedWebViewUA",
+      cookies: {
+        cookies: [
+          { name: "BDUSS", value: "bduss-val", sourceUrl: "https://tieba.baidu.com/mo/q/newmoindex?need_user=1" },
+          { name: "ab_sr", value: "fresh-absr", sourceUrl: "https://tieba.baidu.com/mo/q/newmoindex?need_user=1" },
+        ],
+      },
+    },
+    accountContext,
+  );
+  assert.equal(completed.type, "completed");
+  assert.equal(plugin.__getCredential().userAgent, "Mozilla/5.0 VerifiedWebViewUA");
+  assert.ok(plugin.__getCredential().cookies.some((c) => c.name === "ab_sr" && c.value === "fresh-absr"));
+
+  // Storage options filter ads, blockedKeywords, defaultThreadOrder, and skip album original fetch
+  await plugin.__flare.storage.open("options").write({
+    set: {
+      hideAds: true,
+      defaultThreadOrder: "desc",
+      loadOriginalImages: false,
+      showSubfloorPreviews: false,
+      blockedKeywords: "屏蔽词",
+    },
+  });
+  const forumList = await plugin.capabilities.timelinePage.load(
+    { pageId: "forum", page: { direction: "refresh", limit: 20, parameters: { kw: "数码" } } },
+    accountContext,
+  );
+  assert.equal(forumList.items.length, 1);
+  assert.equal(forumList.items[0].post.key.id, "503");
+
+  const tabs = await plugin.capabilities.post.contextTabs({ key: { id: "503", host: "tieba.baidu.com" } }, accountContext);
+  assert.equal(tabs.tabs[0].filter.defaultOptionId, "desc");
+
+  // Native flare.html.query parses floor and loadOriginalImages:false skips /photo/bw/picture/guide
+  const detail = await plugin.capabilities.post.detail({ key: { id: "503", host: "tieba.baidu.com" } }, accountContext);
+  assert.match(detail.post.content.value, /^<b>原生解析标题<\/b>/);
+  assert.equal(albumRequests, 0);
 });
