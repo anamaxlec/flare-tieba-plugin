@@ -277,7 +277,7 @@ test("floors sanitize HTML links, decode entities, parse relative times, and pag
   assert.ok(!mainContent.includes("pic1.jpg"), "Should strip gallery image from HTML");
   assert.equal(mainPost.media.length, 1);
   assert.equal(mainPost.sourceChannel.name, "图拉丁 & DIY吧");
-  assert.equal(mainPost.authorSubtitle, "楼主 · 吧务 · Lv.12");
+  assert.equal(mainPost.authorSubtitle, "楼主 · 吧务 · Lv.12 · 42 条回复");
   assert.equal(mainPost.favouritesCount, 18);
   assert.deepEqual(JSON.parse(JSON.stringify(mainPost.actions)), [{ action: "Favourite", enabled: false, count: 18 }]);
 
@@ -288,7 +288,7 @@ test("floors sanitize HTML links, decode entities, parse relative times, and pag
   assert.equal(next.items.length, 2);
   assert.equal(next.olderCursor, "30");
   assert.match(next.items[0].post.createdAt, /T09:30:00\+08:00$/);
-  assert.equal(next.items[0].post.authorSubtitle, "2楼 · Lv.8");
+  assert.equal(next.items[0].post.authorSubtitle, "2楼 · Lv.8 · 3 回复");
   assert.equal(next.items[1].post.authorSubtitle, "3楼 · 楼主 · Lv.12");
 });
 
@@ -574,13 +574,20 @@ test("post contextTabs and contextPage support OP-only, descending order, inline
   assert.equal(floorItem.post.media[0].url, "https://tiebapic.baidu.com/floor-photo.jpg");
   assert.doesNotMatch(floorItem.post.content.value, /floor-photo/);
   assert.equal(floorItem.presentation.message, undefined);
+  assert.equal(floorItem.presentation.quotes, undefined);
   assert.doesNotMatch(floorItem.post.content.value, /<blockquote>/);
-  const preview = floorItem.presentation.quotes[0];
-  const threadTarget = preview.target;
+  assert.equal(floorItem.post.authorSubtitle, "2楼 · 3 回复");
+  const replyPreview = floorItem.presentation.replyPreview;
+  const threadTarget = replyPreview.target;
   assert.equal(threadTarget.type, "post");
   assert.equal(threadTarget.key.id, "replies:p999_1002_0");
   assert.equal(floorItem.post.target.key.id, threadTarget.key.id);
-  assert.match(preview.content.value, /<blockquote><b>甲<\/b>: 第一条楼中楼<br><b>楼主<\/b>: 第二条楼中楼<br>查看 3 条回复 ›<\/blockquote>/);
+  assert.equal(replyPreview.totalCount, 3);
+  assert.equal(replyPreview.items.length, 2);
+  assert.equal(replyPreview.items[0].author.displayName, "甲");
+  assert.equal(replyPreview.items[0].content.value, "第一条楼中楼");
+  assert.equal(replyPreview.items[1].author.displayName, "楼主");
+  assert.equal(replyPreview.items[1].content.value, "第二条楼中楼");
 
   // Descending all replies fetches page 2 first in reverse order, then paginates to page 1.
   const descAll = await post.contextPage(
@@ -624,8 +631,9 @@ test("post contextTabs and contextPage support OP-only, descending order, inline
     { key: { id: "999", host: "tieba.baidu.com" }, tabId: "all", filterId: "asc", page: { direction: "refresh", limit: 20, parameters: {} } },
     context,
   );
-  assert.equal(afterReturn.items[0].presentation.quotes[0].key.id, preview.key.id);
-  assert.equal(afterReturn.items[0].presentation.quotes[0].content.value, preview.content.value);
+  assert.equal(afterReturn.items[0].presentation.replyPreview.totalCount, replyPreview.totalCount);
+  assert.equal(afterReturn.items[0].presentation.replyPreview.items[0].key.id, replyPreview.items[0].key.id);
+  assert.equal(afterReturn.items[0].presentation.replyPreview.items[0].content.value, replyPreview.items[0].content.value);
   const reopened = await post.detail({ key: threadTarget.key }, context);
   assert.equal(reopened.post.key.id, threadTarget.key.id);
   assert.equal(subPage.items.length, 2);

@@ -64,6 +64,14 @@ type ThreadPreview = {
   badge?: string;
   badgeIcon?: HostIconV1;
 };
+type ReplyPreviewV1 = {
+  items: PostV1[];
+  target?: NavigationTargetV1;
+  totalCount?: number;
+};
+type PostPresentationWithReplyPreview = PostPresentationV1 & {
+  replyPreview?: ReplyPreviewV1;
+};
 type FloorPage = {
   floors: Floor[];
   nextOffset?: number;
@@ -808,6 +816,13 @@ async function findProfile(
   return matched.profile;
 }
 
+function agreeCountOf(obj: JsonObject | undefined): number | undefined {
+  if (!obj) return undefined;
+  const agree = asObject(obj.agree);
+  const zan = asObject(obj.zan);
+  return numberOrUndefined(obj.agree_num ?? agree?.agree_num ?? obj.like_num ?? zan?.num);
+}
+
 function isAdThread(thread: JsonObject): boolean {
   if (isTrue(thread.is_ad) || isTrue(thread.is_livepost) || isTrue(thread.is_game)) return true;
   if (positiveInt(thread.ad_type) !== undefined) return true;
@@ -840,7 +855,7 @@ function mapThreads(
     const media = threadMedia(thread, tid);
     const parts = [title && "<b>" + escapeHtml(title) + "</b>", summary && escapeHtml(summary).replace(/\n/g, "<br>")];
     const repliesCount = numberOrUndefined(thread.reply_num ?? thread.post_num);
-    const favouritesCount = numberOrUndefined(thread.agree_num ?? thread.like_num);
+    const favouritesCount = agreeCountOf(thread);
     const flags = [
       isTrue(thread.is_top) ? (chinese ? "置顶" : "Pinned") : "",
       isTrue(thread.is_good) ? (chinese ? "精品" : "Featured") : "",
@@ -995,7 +1010,14 @@ async function mapMainPost(
 ): Promise<PostV1> {
   const options = await readOptions();
   const post = mapFloor(floor, tid, id, undefined, forum, context);
-  if (repliesCount !== undefined) post.repliesCount = repliesCount;
+  const chinese = isChineseLocale(context);
+  if (repliesCount !== undefined) {
+    post.repliesCount = repliesCount;
+    const replyLabel = chinese
+      ? repliesCount + " 条回复"
+      : repliesCount + (repliesCount === 1 ? " reply" : " replies");
+    post.authorSubtitle = [post.authorSubtitle, replyLabel].filter(Boolean).join(" · ");
+  }
   const likes = favouritesCount ?? floor.favouritesCount;
   if (likes !== undefined) {
     post.favouritesCount = likes;
@@ -1035,7 +1057,7 @@ async function loadFloors(
       totalPage: positiveInt(info?.total_page) ?? 1,
       forum,
       repliesCount: numberOrUndefined(thread?.reply_num),
-      favouritesCount: numberOrUndefined(thread?.agree_num ?? thread?.like_num),
+      favouritesCount: agreeCountOf(thread),
     };
   }
   const data = await requestData(path + "&is_ajax=1", context);
@@ -1152,6 +1174,7 @@ async function parseFloorsAsync(html: string, nested = false, allowMissingPid = 
             time: text(row.time).trim(),
             media,
             repliesCount,
+            favouritesCount: agreeCountOf(info),
             level: levelDigits,
             isLz,
             isBawu,
@@ -1206,6 +1229,7 @@ function parseFloors(html: string, nested = false, allowMissingPid = false): Flo
       time: stripTags(classContent(body, "span", "list_item_time")).trim(),
       media,
       repliesCount,
+      favouritesCount: agreeCountOf(info),
       level: levelMatch?.[1],
       isLz,
       isBawu,
@@ -1227,27 +1251,41 @@ function floorItem(
   if (!showSubfloorPreviews || !post.target || !count) return { type: "post", post };
 
   const chinese = isChineseLocale(context);
-  const lines = (floor.subfloorPreviews ?? []).map((sub) => {
-    const name = sub.author?.displayName || sub.author?.handle || (chinese ? "贴吧用户" : "Tieba user");
-    const plain = stripTags(sub.content.replace(/<br\s*\/?>/gi, " ")).replace(/\s+/g, " ").trim();
-    const chars = Array.from(plain);
-    const snippet = chars.slice(0, 60).join("") + (chars.length > 60 ? "…" : "");
-    return "<b>" + escapeHtml(name) + "</b>" + (snippet ? ": " + escapeHtml(snippet) : "");
+  const previewItems: PostV1[] = (floor.subfloorPreviews ?? []).slice(0, 2).map((sub, idx) => {
+    const fallbackName = chinese ? "贴吧用户" : "Tieba user";
+    const author = sub.author ?? {
+      key: key("subfloor-author:" + id + ":" + idx),
+      handle: "tieba",
+      displayName: fallbackName,
+    };
+    const subtitle = [
+      sub.isLz ? (chinese ? "楼主" : "OP") : "",
+      sub.isBawu ? (chinese ? "吧务" : "Mod") : "",
+    ].filter(Boolean).join(" · ");
+    return {
+      key: key("subfloor-preview:" + id + ":" + sub.pid + ":" + idx),
+      author,
+      authorSubtitle: subtitle,
+      createdAt: parseTiebaTime(sub.time) ?? post.createdAt,
+      content: { format: "html", value: sub.content.trim() || " " },
+      media: sub.media.length ? sub.media : undefined,
+      detailType: "post",
+      target: post.target,
+      sourceLanguages: LANGUAGE,
+    } as PostV1;
   });
-  lines.push(chinese ? "查看 " + count + " 条回复 ›" : (count === 1 ? "View 1 reply ›" : "View " + count + " replies ›"));
+  const presentation: PostPresentationWithReplyPreview = {
+    replyPreview: {
+      items: previewItems,
+      target: post.target,
+      totalCount: Math.max(count, previewItems.length),
+    },
+  };
   return {
     type: "post",
     post,
-    presentation: {
-      quotes: [{
-        key: key("subfloor-preview:" + id),
-        createdAt: post.createdAt,
-        content: { format: "html", value: "<blockquote>" + lines.join("<br>") + "</blockquote>" },
-        target: post.target,
-        sourceLanguages: LANGUAGE,
-      }],
-    },
-  };
+    presentation,
+  } as TimelineItemV1;
 }
 
 function mapFloor(
@@ -1261,11 +1299,15 @@ function mapFloor(
   const thread = !postRef(id)?.pid;
   const chinese = isChineseLocale(context);
   const title = thread && floor.title ? "<b>" + escapeHtml(floor.title) + "</b><br>" : "";
+  const floorReplyLabel = !thread && !parent && floor.repliesCount && floor.repliesCount > 0
+    ? (chinese ? floor.repliesCount + " 回复" : floor.repliesCount + (floor.repliesCount === 1 ? " reply" : " replies"))
+    : "";
   const authorSubtitle = [
     !parent && floor.index > 1 ? (chinese ? floor.index + "楼" : "#" + floor.index) : "",
     floor.isLz ? (chinese ? "楼主" : "OP") : "",
     floor.isBawu ? (chinese ? "吧务" : "Mod") : "",
     floor.level ? "Lv." + floor.level : "",
+    floorReplyLabel,
   ].filter(Boolean).join(" · ");
   const hasThread = !thread && !parent && !id.startsWith("replies:") && floor.repliesCount;
   const target: NavigationTargetV1 | undefined = hasThread
@@ -1284,6 +1326,10 @@ function mapFloor(
     url: thread ? threadUrl(tid) : threadUrl(tid) + "?pid=" + (parent?.pid ?? floor.pid) + "#" + floor.pid,
     replyTo: thread ? undefined : key(parent?.key ?? tid),
     repliesCount: floor.repliesCount,
+    favouritesCount: floor.favouritesCount,
+    actions: floor.favouritesCount !== undefined
+      ? [{ action: "Favourite", enabled: false, count: floor.favouritesCount }]
+      : undefined,
     sourceChannel: forumChannel(forum ?? ""),
     sourceLanguages: LANGUAGE,
   } as PostV1;
