@@ -718,7 +718,10 @@ async function loadForum(forum: string, page: PageRequestV1, context: PluginInvo
   const options = await readOptions();
   const position = pagePosition(page, 0);
   const path = "/mo/q/frs?kw=" + encodeURIComponent(forum) + "&pn=" + position.batch;
-  const response = await requestSite(path, context, true);
+  const response = await requestSite(path, context, true).catch((error: unknown) => {
+    if (asObject(error)?.code !== "Network") throw error;
+    return requestSite(path, context, true);
+  });
   const html = response.body;
   const list = inlineJson(html, /\bthread_list:\s*(?=\[)/);
   if (!Array.isArray(list)) {

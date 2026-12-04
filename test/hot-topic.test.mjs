@@ -458,6 +458,42 @@ test("forum timeline shows pinned/featured badges, likes, reply subtitles, and s
   assert.ok(Date.parse(search.items[0].feed.createdAt) > Date.parse("2020-01-01T00:00:00Z"));
 });
 
+test("C2: a forum timeline retries a transient connection failure once", async () => {
+  const origin = "https://tieba.baidu.com";
+  const context = { scope: "guest", origin, locale: "zh-Hans", credentialAvailable: false };
+  const request = {
+    timelineId: "forum:显卡",
+    page: { direction: "refresh", limit: 20, parameters: {} },
+    parameters: { kw: "显卡" },
+  };
+  const requests = [];
+  let failedAttemptsRemaining = 1;
+  const plugin = loadTiebaPlugin(async ({ url }) => {
+    requests.push(url);
+    if (failedAttemptsRemaining > 0) {
+      failedAttemptsRemaining--;
+      throw Object.assign(new Error("Connection unavailable"), { code: "host.unavailable" });
+    }
+    return {
+      status: 200,
+      headers: {},
+      body: '<script>var x = {thread_list: [{"tid":101,"title":"普通帖子"}]};</script>',
+    };
+  });
+
+  const page = await plugin.capabilities.timeline.page(request, context);
+  assert.equal(page.items[0].post.key.id, "101");
+  assert.deepEqual(requests, [
+    origin + "/mo/q/frs?kw=" + encodeURIComponent("显卡") + "&pn=0",
+    origin + "/mo/q/frs?kw=" + encodeURIComponent("显卡") + "&pn=0",
+  ]);
+
+  failedAttemptsRemaining = 3;
+  requests.length = 0;
+  await assert.rejects(() => plugin.capabilities.timeline.page(request, context), (error) => error.code === "Network");
+  assert.equal(requests.length, 2);
+});
+
 test("post contextTabs and contextPage support OP-only, descending order, inline subfloor previews, and楼中楼", async () => {
   const origin = "https://tieba.baidu.com";
   const context = { scope: "guest", origin, locale: "zh-Hans", credentialAvailable: false };
