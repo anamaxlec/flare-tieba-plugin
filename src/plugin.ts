@@ -19,17 +19,30 @@ const JSON_HEADERS = {
 };
 
 const CAPABILITIES = {
+  "flare.datasource.account-capabilities/v1": ["negotiate"],
   "flare.datasource.timeline/v1": ["page"],
   "flare.datasource.tab-catalog/v1": ["page"],
-  "flare.datasource.post/v1": ["detail", "context"],
+  "flare.datasource.post/v1": ["detail", "context", "contextTabs", "contextPage"],
   "flare.datasource.search/v1": ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
   "flare.datasource.profile/v1": ["byId", "byHandle"],
 };
 
 type JsonObject = Record<string, unknown>;
 type TiebaCookie = { name: string; value: string };
-type ThreadPreview = { post: PostV1; title: string; summary: string; lastActivity: string };
-type FloorPage = { floors: Floor[]; nextOffset?: number; forum?: string; repliesCount?: number };
+type ThreadPreview = {
+  post: PostV1;
+  badge?: string;
+  badgeIcon?: HostIconV1;
+};
+type FloorPage = {
+  floors: Floor[];
+  nextOffset?: number;
+  pageSize?: number;
+  totalPage?: number;
+  forum?: string;
+  repliesCount?: number;
+  favouritesCount?: number;
+};
 
 type Floor = {
   pid: string;
@@ -40,7 +53,33 @@ type Floor = {
   time: string;
   media: MediaV1[];
   repliesCount?: number;
+  favouritesCount?: number;
+  level?: string;
+  isLz?: boolean;
+  isBawu?: boolean;
+  subfloorPreviews?: Floor[];
 };
+
+const THREAD_OP_INFO = new Map<string, { authorId?: string; level?: string }>();
+
+function rememberThreadOp(tid: string, authorId?: string, level?: string): void {
+  if (!authorId && !level) return;
+  if (THREAD_OP_INFO.size >= 200) {
+    const oldest = THREAD_OP_INFO.keys().next().value;
+    if (oldest !== undefined) THREAD_OP_INFO.delete(oldest);
+  }
+  THREAD_OP_INFO.set(tid, { authorId, level });
+}
+
+function applyThreadOpInfo(tid: string, floors: Floor[]): void {
+  const info = THREAD_OP_INFO.get(tid);
+  if (!info) return;
+  for (const floor of floors) {
+    const sameOp = Boolean(info.authorId && floor.author?.key.id === info.authorId);
+    if (sameOp) floor.isLz = true;
+    if (!floor.level && info.level && (floor.index === 1 || sameOp)) floor.level = info.level;
+  }
+}
 
 defineFlareSocialPlugin({
   detector: {
@@ -83,13 +122,19 @@ defineFlareSocialPlugin({
     },
   },
   capabilities: {
+    accountCapabilities: {
+      async negotiate(_request, context) {
+        if (context.scope === "account") await readCookies(context);
+        return { capabilities: CAPABILITIES };
+      },
+    },
     timeline: {
       async page(request, context) {
         const { timelineId, page } = request;
         if (timelineId === "hot") return pageRows(await hotTopics(context), page);
-        if (timelineId === "recommend") return loadRecommendations(page, context, true);
+        if (timelineId === "recommend") return loadRecommendations(page, context);
         const forum = text(request.parameters.kw || page.parameters.kw || timelineId.match(/^forum:(.+)$/)?.[1]).trim();
-        if (!forum) fail("Unsupported", "找不到此时间线对应的贴吧");
+        if (!forum) fail("Unsupported", "error.timelineForumMissing", "No forum matches this timeline");
         return loadForum(forum, page, context);
       },
     },
@@ -123,9 +168,9 @@ defineFlareSocialPlugin({
         if (context.accountId === id) {
           const profile = await verifiedAccount(context.origin, await readCookies(context));
           if (profile?.key.id === id) return profile;
-          fail("AuthenticationRequired", "贴吧登录已失效，请重新登录");
+          fail("AuthenticationRequired", "error.sessionExpired", "Tieba session expired. Please sign in again.");
         }
-        return findProfile(id, context);
+        return findProfile(id, context, request.entityToken);
       },
       async byHandle({ handle }, context) {
         return findProfile(handle, context);
@@ -134,17 +179,80 @@ defineFlareSocialPlugin({
     post: {
       async detail({ key: { id } }, context) {
         const topicId = hotTopicId(id);
-        const post = topicId
-          ? hotTopicPost(topicId, (await fetchHotTopic(topicId, 1, "0", context)).topic_info)
-          : await loadPostDetail(id, context);
-        return { post };
+        if (!topicId) return { post: await loadPostDetail(id, context) };
+        const data = await fetchHotTopic(topicId, 1, "0", context);
+        const firstThreadTime = mapThreads(extractHotTopicThreads(data).threads, undefined, context)[0]?.post.createdAt;
+        return { post: hotTopicPost(topicId, data.topic_info, firstThreadTime) };
+      },
+      async contextTabs({ key: { id } }) {
+        if (hotTopicId(id)) {
+          return {
+            tabs: [{ id: "threads", title: { key: "contextTab.threads", fallback: "Related threads" } }],
+          };
+        }
+        const ref = postRef(id);
+        if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
+        if (ref.parent) return { tabs: [] };
+        if (ref.pid) {
+          return {
+            tabs: [{ id: "replies", title: { key: "contextTab.subfloors", fallback: "Replies" } }],
+            replyTabId: "replies",
+          };
+        }
+        const orderFilter: PostContextFilterV2 = {
+          defaultOptionId: "asc",
+          options: [
+            { id: "asc", title: { key: "contextFilter.asc", fallback: "Oldest first" } },
+            { id: "desc", title: { key: "contextFilter.desc", fallback: "Newest first" } },
+          ],
+        };
+        return {
+          tabs: [
+            { id: "all", title: { key: "contextTab.all", fallback: "All replies" }, filter: orderFilter },
+            { id: "lz", title: { key: "contextTab.lz", fallback: "OP only" }, filter: orderFilter },
+          ],
+          replyTabId: "all",
+        };
+      },
+      async contextPage(request, context) {
+        const id = request.key.id;
+        const topicId = hotTopicId(id);
+        if (topicId) return loadHotTopic(topicId, request.page, context, false);
+        const ref = postRef(id);
+        if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
+        if (ref.parent) return { items: [], endReached: true };
+        const page = request.page;
+        if (ref.pid) {
+          const { batch, skip } = pagePosition(page, 0);
+          const loaded = await loadSubfloors(ref.tid, ref.pid, batch, context);
+          const parent: ParentFloor = { pid: ref.pid, key: id, offset: ref.offset ?? 0 };
+          const items: TimelineItemV1[] = loaded.floors.map((floor) => ({
+            type: "post" as const,
+            post: {
+              ...mapFloor(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, parent), parent, undefined, context),
+              replyTo: undefined,
+            },
+          }));
+          return pageRows(items, page, { batch, skip }, loaded.nextOffset !== undefined, loaded.nextOffset);
+        }
+        const seeLz = request.tabId === "lz";
+        const desc = request.filterId === "desc";
+        if (desc) {
+          return loadDescendingThreadFloors(ref.tid, page, seeLz, context);
+        }
+        const { batch, skip } = pagePosition(page, 0);
+        const loaded = await loadFloors(ref.tid, batch, context, seeLz);
+        const items = loaded.floors.filter(({ index }) => index !== 1).map((floor) =>
+          floorItem(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, undefined, seeLz), context),
+        );
+        return pageRows(items, page, { batch, skip }, loaded.nextOffset !== undefined, loaded.nextOffset);
       },
       async context(request, context) {
         const id = request.key.id;
         const topicId = hotTopicId(id);
         if (topicId) return loadHotTopic(topicId, request.page, context);
         const ref = postRef(id);
-        if (!ref) fail("NotFound", "找不到这篇帖子");
+        if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
         const page = request.page;
         const { batch, skip } = pagePosition(page, 0);
         const refresh = page.direction === "refresh";
@@ -154,18 +262,22 @@ defineFlareSocialPlugin({
         }
         const parent = ref.pid ? { pid: ref.pid, key: id, offset: ref.offset ?? 0 } : undefined;
         const loaded = await (parent ? loadSubfloors(ref.tid, parent.pid, batch, context) : loadFloors(ref.tid, batch, context));
-        const items: TimelineItemV1[] = loaded.floors.filter(({ index }) => parent || index !== 1).map((floor) => ({
-          type: "post" as const,
-          // The main floor is already a row in this page. Reply references make Flare repeat it above each reply.
-          post: { ...mapFloor(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, parent), parent), replyTo: undefined },
-        }));
-        const result = pageRows(items, { ...page, limit: page.limit - Number(refresh) },
+        const items = loaded.floors.filter(({ index }) => parent || index !== 1).map((floor) => {
+          const floorId = replyKey(ref.tid, floor.pid, batch, parent);
+          // The selected floor is already a row in this page.
+          return parent
+            ? { type: "post" as const, post: { ...mapFloor(floor, ref.tid, floorId, parent, undefined, context), replyTo: undefined } }
+            : floorItem(floor, ref.tid, floorId, context);
+        });
+        const limit = Math.max(1, page.limit);
+        const replyLimit = Math.max(0, limit - Number(refresh));
+        const result = pageRows(items, { ...page, limit: replyLimit },
           { batch, skip }, loaded.nextOffset !== undefined, loaded.nextOffset);
         if (refresh) {
           // Flare renders context rows directly, including the selected post at the top.
           const post = parent
             ? await loadPostDetail(id, context)
-            : await mapMainPost(firstFloor(loaded.floors), ref.tid, id, loaded.forum ?? "", loaded.repliesCount, context);
+            : await mapMainPost(firstFloor(loaded.floors), ref.tid, id, loaded.forum ?? "", loaded.repliesCount, loaded.favouritesCount, context);
           result.items?.unshift({ type: "post", post });
         }
         return result;
@@ -173,6 +285,41 @@ defineFlareSocialPlugin({
     },
   },
 });
+
+async function loadDescendingThreadFloors(
+  tid: string,
+  page: PageRequestV1,
+  seeLz: boolean,
+  context: PluginInvocationContextV1,
+): Promise<PageV1<TimelineItemV1>> {
+  let pbOffset: number;
+  let skip = 0;
+  let loaded: FloorPage;
+  if (page.direction === "refresh") {
+    const first = await loadFloors(tid, 0, context, seeLz);
+    const totalPage = first.totalPage ?? 1;
+    const pageSize = first.pageSize ?? 30;
+    pbOffset = Math.max(0, (totalPage - 1) * pageSize);
+    loaded = pbOffset === 0 ? first : await loadFloors(tid, pbOffset, context, seeLz);
+    while (pbOffset > 0 && loaded.floors.every(({ index }) => index === 1)) {
+      pbOffset = Math.max(0, pbOffset - pageSize);
+      loaded = pbOffset === 0 ? first : await loadFloors(tid, pbOffset, context, seeLz);
+    }
+  } else {
+    const pos = pagePosition(page, 0);
+    pbOffset = pos.batch;
+    skip = pos.skip;
+    loaded = await loadFloors(tid, pbOffset, context, seeLz);
+  }
+  const pageSize = loaded.pageSize ?? 30;
+  const items: TimelineItemV1[] = [...loaded.floors]
+    .reverse()
+    .filter(({ index }) => index !== 1)
+    .map((floor) => floorItem(floor, tid, replyKey(tid, floor.pid, pbOffset, undefined, seeLz), context));
+  const hasMore = pbOffset > 0;
+  const nextOffset = Math.max(0, pbOffset - pageSize);
+  return pageRows(items, page, { batch: pbOffset, skip }, hasMore, nextOffset);
+}
 
 async function verifiedAccount(origin: string, cookies: TiebaCookie[]): Promise<ProfileV1 | undefined> {
   const response = await hostRequest(origin + ACCOUNT_PATH, cookies);
@@ -198,7 +345,7 @@ async function loadCatalog(page: PageRequestV1, context: PluginInvocationContext
   if (page.direction === "older") {
     const next = /^followed:(\d+)$/.exec(page.cursor ?? "");
     const batch = positiveInt(next?.[1]);
-    if (!batch || !cookies.length) fail("Validation", "关注吧的分页位置无效");
+    if (!batch || !cookies.length) fail("Validation", "error.followedCursorInvalid", "Followed forums pagination cursor is invalid");
     const followed = await loadFollowedPage(batch, context, cookies);
     return forumCatalog(followed.rows, [], followed.next);
   }
@@ -227,7 +374,7 @@ async function loadForumGuide(context: PluginInvocationContextV1, cookies: Tieba
   requireStatus(response);
   const root = parseJsonObject(response.body);
   if (Number(root?.error_code) !== 0 || !Array.isArray(root?.like_forum)) {
-    fail("InvalidResponse", "贴吧没有返回关注吧列表");
+    fail("InvalidResponse", "error.followedListMissing", "Tieba did not return your followed forums");
   }
   return { rows: root.like_forum as unknown[], hasMore: isTrue(root.like_forum_has_more) };
 }
@@ -236,7 +383,7 @@ async function loadFollowedPage(batch: number, context: PluginInvocationContextV
   const profile = await verifiedAccount(context.origin, cookies);
   const portrait = profile?.avatarUrl?.match(/\/([\w.-]+)(?:[?#]|$)/)?.[1];
   if (!profile || profile.key.id !== context.accountId || !portrait) {
-    fail("AuthenticationRequired", "请登录贴吧后查看完整关注列表");
+    fail("AuthenticationRequired", "error.followedAuthRequired", "Please sign in to Tieba to view your full followed forums list");
   }
   const query = {
     _client_type: "20",
@@ -253,10 +400,22 @@ async function loadFollowedPage(batch: number, context: PluginInvocationContextV
   const root = parseJsonObject(response.body);
   const data = asObject(root?.data);
   if (Number(root?.error_code) !== 0 || !data || !Array.isArray(data.like)) {
-    fail("InvalidResponse", "贴吧没有返回关注吧的分页数据");
+    fail("InvalidResponse", "error.followedPageMissing", "Tieba did not return followed forums pagination data");
   }
   const rows = data.like as unknown[];
   return { rows, next: rows.length && isTrue(data.has_more) ? "followed:" + (batch + 1) : undefined };
+}
+
+function forumTimelineId(name: string, forumId?: string): string {
+  if (forumId) return "forum-" + forumId;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < name.length; i += 1) {
+    const code = name.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 + code, 0x85ebca6b) >>> 0;
+  }
+  return "forum-name-" + h1.toString(36) + "-" + h2.toString(36);
 }
 
 function forumCatalog(followed: unknown[], recommended: unknown[], cursor?: string): PageV1<TimelineSectionV1> {
@@ -269,12 +428,12 @@ function forumCatalog(followed: unknown[], recommended: unknown[], cursor?: stri
     const items: TimelineDescriptorV1[] = [];
     for (const value of forums) {
       const forum = asObject(value);
-      const name = text(forum?.forum_name ?? forum?.name).trim();
+      const name = decodeEntities(text(forum?.forum_name ?? forum?.name)).trim();
       if (!name || seen.has(name)) continue;
       seen.add(name);
       const forumId = numericId(forum?.forum_id ?? forum?.id);
       items.push({
-        id: forumId ? "forum-" + forumId : "forum",
+        id: forumTimelineId(name, forumId),
         title: { value: name + "吧" },
         icon: "List",
         parameters: { kw: name },
@@ -285,24 +444,38 @@ function forumCatalog(followed: unknown[], recommended: unknown[], cursor?: stri
   return { items: sections, olderCursor: cursor, endReached: cursor === undefined };
 }
 
+const hotTopicTimes = new Map<string, string>();
+
+function rememberHotTopicTime(id: string, createdAt: string): void {
+  if (hotTopicTimes.size >= 200) {
+    const oldest = hotTopicTimes.keys().next().value;
+    if (oldest !== undefined) hotTopicTimes.delete(oldest);
+  }
+  hotTopicTimes.set(id, createdAt);
+}
+
 async function hotTopics(context: PluginInvocationContextV1): Promise<{ type: "feed"; feed: FeedV1 }[]> {
+  const chinese = isChineseLocale(context);
   const data = await requestData("/hottopic/browse/topicList", context);
   const entries = asArray(asObject(data.bang_topic)?.topic_list);
   return entries.flatMap((value) => {
     const topic = asObject(value);
     const id = numericId(topic?.topic_id);
-    const title = text(topic?.topic_name).trim();
+    const title = decodeEntities(text(topic?.topic_name)).trim();
     if (!topic || !id || !title) return [];
     const url = hotTopicUrl(id, title);
     const picture = httpsUrl(text(topic.topic_pic));
-    const summary = text(topic.topic_desc ?? topic.abstract);
+    const summary = decodeEntities(text(topic.topic_desc ?? topic.abstract)).trim();
+    const parsedTime = isoFromEpoch(topic.create_time ?? topic.update_time);
+    const createdAt = parsedTime ?? postTime();
+    if (parsedTime) rememberHotTopicTime(id, parsedTime);
     return [{
       type: "feed",
       feed: {
         url,
         title,
-        createdAt: postTime(topic.create_time),
-        source: { name: "贴吧热议" },
+        createdAt,
+        source: { name: chinese ? "贴吧热议" : "Tieba Hot" },
         target: { type: "post", key: key("hot:" + id) },
         description: summary ? { format: "plain", value: summary } : undefined,
         media: picture ? { id: "hot-" + id, type: "image", url: picture } : undefined,
@@ -325,25 +498,45 @@ async function fetchHotTopic(id: string, batch: number, lastId: string, context:
     "&rn=" + HOT_TOPIC_PAGE_SIZE + "&offset=" + (batch - 1) * HOT_TOPIC_PAGE_SIZE + "&last_id=" + lastId +
     "&_client_type=wap_smart", context);
   const data = parseJsonObject(response.body);
-  if (!data) fail("InvalidResponse", "贴吧返回了无法读取的热议话题");
+  if (!data) fail("InvalidResponse", "error.hotTopicUnreadable", "Tieba returned an unreadable hot topic");
   if (Number(data.error_code) !== 0) {
     const message = text(data.error_msg);
-    if (/不存在|已删除/.test(message)) fail("NotFound", message);
-    fail("Remote", message || "贴吧热议话题暂不可用");
+    if (/不存在|已删除/.test(message)) {
+      failRemoteMessage("NotFound", message, "error.hotTopicNotFound", "Tieba hot topic not found");
+    }
+    failRemoteMessage("Remote", message, "error.hotTopicUnavailable", "This Tieba hot topic is temporarily unavailable");
   }
   return data;
 }
 
-function hotTopicPost(id: string, value: unknown): PostV1 {
+function extractHotTopicThreads(data: JsonObject, existingPinned = "0"): { threads: JsonObject[]; featured: string } {
+  const cards = asArray(data.area_card_list).flatMap((area) => asArray(asObject(area)?.card_data));
+  let featured = existingPinned;
+  const threads = cards.flatMap((value) => {
+    const card = asObject(value);
+    const thread = asObject(asObject(card?.data)?.thread_info) ??
+      (card?.card_type === "hot-thread" ? asObject(card.card_data) : undefined);
+    if (!thread) return [];
+    if (featured === "0" && card?.card_type === "common_thread") {
+      featured = numericId(thread.tid) ?? "0";
+    }
+    return [thread];
+  });
+  return { threads, featured };
+}
+
+function hotTopicPost(id: string, value: unknown, fallbackCreatedAt?: string): PostV1 {
   const topic = asObject(value);
-  const title = text(topic?.topic_name).trim();
-  if (!topic || numericId(topic.topic_id) !== id || !title) fail("NotFound", "找不到这个贴吧热议话题");
-  const summary = text(topic.topic_desc).trim();
+  const title = decodeEntities(text(topic?.topic_name)).trim();
+  if (!topic || numericId(topic.topic_id) !== id || !title) {
+    fail("NotFound", "error.hotTopicNotFound", "Tieba hot topic not found");
+  }
+  const summary = decodeEntities(text(topic.topic_desc)).trim();
   const cover = httpsUrl(text(topic.topic_pic) || text(asObject(asArray(topic.media)[0])?.src_pic));
   const postId = "hot:" + id;
   return {
     key: key(postId),
-    createdAt: isoFromEpoch(topic.create_time) ?? new Date(0).toISOString(),
+    createdAt: isoFromEpoch(topic.create_time ?? topic.update_time) ?? hotTopicTimes.get(id) ?? fallbackCreatedAt ?? postTime(),
     content: { format: "html", value: "<b>" + escapeHtml(title) + "</b>" +
       (summary ? "<br>" + escapeHtml(summary).replace(/\n/g, "<br>") : "") },
     url: hotTopicUrl(id, title),
@@ -352,38 +545,34 @@ function hotTopicPost(id: string, value: unknown): PostV1 {
   };
 }
 
-async function loadHotTopic(id: string, page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
+async function loadHotTopic(
+  id: string,
+  page: PageRequestV1,
+  context: PluginInvocationContextV1,
+  includeRoot = true,
+): Promise<PageV1<TimelineItemV1>> {
   const cursor = /^(\d+):(\d+):(\d+):(\d+)$/.exec(page.direction === "refresh" ? "1:0:0:0" : page.cursor ?? "");
   const batch = Number(cursor?.[1]);
   const skip = Number(cursor?.[2]);
   if (!cursor || page.direction === "newer" || !Number.isSafeInteger(batch) || batch < 1 || !Number.isSafeInteger(skip)) {
-    fail("Validation", "热议话题的分页位置无效");
+    fail("Validation", "error.hotTopicCursorInvalid", "Hot topic pagination cursor is invalid");
   }
   const [, , , lastId, pinnedId] = cursor;
   const data = await fetchHotTopic(id, batch, lastId, context);
-  const cards = asArray(data.area_card_list).flatMap((area) => asArray(asObject(area)?.card_data));
-  let featured = pinnedId;
-  const threads = cards.flatMap((value) => {
-    const card = asObject(value);
-    const thread = asObject(asObject(card?.data)?.thread_info) ??
-      (card?.card_type === "hot-thread" ? asObject(card.card_data) : undefined);
-    if (!thread) return [];
-    if (batch === 1 && featured === "0" && card?.card_type === "common_thread") {
-      featured = numericId(thread.tid) ?? "0";
-    }
-    return [thread];
-  });
-  const related = mapThreads(threads);
-  const rows: TimelineItemV1[] = related.filter(({ post }) => batch === 1 || post.key.id !== featured).map(threadPost);
-  if (batch === 1) rows.unshift({ type: "post", post: hotTopicPost(id, data.topic_info) });
+  const { threads, featured } = extractHotTopicThreads(data, batch === 1 ? pinnedId : "done");
+  const resolvedFeatured = batch === 1 ? featured : pinnedId;
+  const related = mapThreads(threads, undefined, context);
+  const rows: TimelineItemV1[] = related.filter(({ post }) => batch === 1 || post.key.id !== resolvedFeatured).map(threadPost);
+  if (includeRoot && batch === 1) rows.unshift({ type: "post", post: hotTopicPost(id, data.topic_info, related[0]?.post.createdAt) });
 
-  const items = rows.slice(skip, skip + page.limit);
+  const limit = Math.max(1, page.limit);
+  const items = rows.slice(skip, skip + limit);
   const end = skip + items.length;
   const nextId = numericId(threads[threads.length - 1]?.tid);
   const olderCursor = end < rows.length
-    ? [batch, end, lastId, featured].join(":")
+    ? [batch, end, lastId, resolvedFeatured].join(":")
     : isTrue(data.has_more) && nextId && nextId !== lastId
-      ? [batch + 1, 0, nextId, featured].join(":")
+      ? [batch + 1, 0, nextId, resolvedFeatured].join(":")
       : undefined;
   return { items, olderCursor, endReached: olderCursor === undefined };
 }
@@ -391,15 +580,15 @@ async function loadHotTopic(id: string, page: PageRequestV1, context: PluginInvo
 async function recommendedPosts(batch: number, context: PluginInvocationContextV1) {
   const data = await requestData("/mo/q/recommend?pn=" + batch, context);
   const rows = [...asArray(data.hot_thread_list), ...asArray(data.video_thread_list)];
-  return { items: mapThreads(rows), hasMore: rows.length > 0 };
+  return { items: mapThreads(rows, undefined, context), hasMore: rows.length > 0 };
 }
 
 async function loadRecommendations(
-  page: PageRequestV1, context: PluginInvocationContextV1, compact = false,
+  page: PageRequestV1, context: PluginInvocationContextV1,
 ): Promise<PageV1<TimelineItemV1>> {
   const position = pagePosition(page);
   const { items, hasMore } = await recommendedPosts(position.batch, context);
-  return pageRows(items.map(compact ? threadFeed : threadPost), page, position, hasMore);
+  return pageRows(items.map(threadPost), page, position, hasMore);
 }
 
 async function loadForum(forum: string, page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
@@ -409,39 +598,50 @@ async function loadForum(forum: string, page: PageRequestV1, context: PluginInvo
   const html = response.body;
   const list = inlineJson(html, /\bthread_list:\s*(?=\[)/);
   if (!Array.isArray(list)) {
-    if (/本吧暂不开放|该吧不存在|此吧不存在/.test(html)) fail("NotFound", "这个贴吧暂不可用");
-    fail("InvalidResponse", "贴吧没有返回帖子列表");
+    if (/本吧暂不开放|该吧不存在|此吧不存在/.test(html)) {
+      fail("NotFound", "error.forumUnavailable", "This Tieba forum is temporarily unavailable");
+    }
+    fail("InvalidResponse", "error.forumThreadsMissing", "Tieba did not return a thread list");
   }
   const info = asObject(inlineJson(html, /\bpage:\s*(?=\{"req_num":)/));
   const size = positiveInt(info?.page_size) ?? 30;
   const offset = numberOrUndefined(info?.offset) ?? position.batch;
   const next = offset + size;
   const hasMore = list.length > 0 && next < (positiveInt(info?.total_page) ?? 1) * size && next > position.batch;
-  return pageRows(mapThreads(list, forum).map(threadFeed), page, position, hasMore, next);
+  return pageRows(mapThreads(list, forum, context, false).map(threadPost), page, position, hasMore, next);
 }
 
 async function loadPostSearch({ query, page }: SearchRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
   const word = query.trim();
   if (!word) return { items: [], endReached: true };
   const position = pagePosition(page);
+  const chinese = isChineseLocale(context);
   const suffix = "?word=" + encodeURIComponent(word) + "&pn=" + position.batch;
   const data = await requestData("/mo/q/search/thread" + suffix, context);
-  const posts = mapThreads(asArray(data.post_list)).map(threadPost);
+  const posts = mapThreads(asArray(data.post_list), undefined, context).map(threadPost);
   if (position.batch === 1) {
     // The search surface has no forum entity. Put an exact forum match above the posts.
     const forums = await requestData("/mo/q/search/forum" + suffix, context).catch(() => undefined);
     const forum = asObject(forums?.exactMatch);
-    const name = text(forum?.forum_name);
+    const name = decodeEntities(text(forum?.forum_name)).trim();
     if (name) {
       const image = httpsUrl(text(forum?.avatar));
+      const intro = decodeEntities(text(forum?.intro ?? forum?.slogan)).trim();
+      const concerns = text(forum?.concern_num).trim();
+      const totalPosts = text(forum?.post_num).trim();
+      const stats = [
+        concerns ? (chinese ? "关注 " + concerns : concerns + " followers") : "",
+        totalPosts ? (chinese ? "帖子 " + totalPosts : totalPosts + " posts") : "",
+      ].filter(Boolean).join(" · ");
+      const descriptionText = [stats, intro].filter(Boolean).join("\n");
       posts.unshift({
         type: "feed",
         feed: {
           url: TIEBA_ORIGIN + "/mo/q/frs?kw=" + encodeURIComponent(name),
           title: name + "吧",
-          description: { format: "plain", value: text(forum?.intro ?? forum?.slogan) },
-          createdAt: postTime(),
-          source: { name: "百度贴吧" },
+          description: descriptionText ? { format: "plain", value: descriptionText } : undefined,
+          createdAt: postTime(forum?.create_time),
+          source: { name: chinese ? "百度贴吧" : "Baidu Tieba" },
           media: image ? { id: "forum-" + name, type: "image", url: image } : undefined,
           sourceLanguages: LANGUAGE,
         },
@@ -451,84 +651,116 @@ async function loadPostSearch({ query, page }: SearchRequestV1, context: PluginI
   return pageRows(posts, page, position, isTrue(data.has_more));
 }
 
-async function searchUsers(query: string, batch: number, context: PluginInvocationContextV1) {
+async function searchUserEntries(query: string, batch: number, context: PluginInvocationContextV1) {
   const data = await requestData("/mo/q/search/user?word=" + encodeURIComponent(query) + "&pn=" + batch, context);
-  const unique = new Map<string, ProfileV1>();
+  const unique = new Map<string, { profile: ProfileV1; uid?: string }>();
   for (const value of [data.exactMatch, ...asArray(data.fuzzyMatch)]) {
-    const user = mapUser(value);
-    if (user) unique.set(user.key.id, user);
+    const raw = asObject(value);
+    const user = mapUser(raw);
+    if (user) {
+      unique.set(user.key.id, { profile: user, uid: numericId(raw?.id ?? raw?.uid ?? raw?.user_id) });
+    }
   }
-  return { users: [...unique.values()], hasMore: isTrue(data.has_more) };
+  return { entries: [...unique.values()], hasMore: isTrue(data.has_more) };
 }
 
-async function findProfile(handle: string, context: PluginInvocationContextV1): Promise<ProfileV1> {
-  const { users } = await searchUsers(handle, 1, context);
-  const profile = users.find((user) => user.key.id === handle || user.handle === handle);
-  if (!profile) fail("NotFound", "找不到这位吧友");
-  return profile;
+async function searchUsers(query: string, batch: number, context: PluginInvocationContextV1) {
+  const { entries, hasMore } = await searchUserEntries(query, batch, context);
+  return { users: entries.map(({ profile }) => profile), hasMore };
 }
 
-function mapThreads(rows: unknown[], forum?: string): ThreadPreview[] {
+async function findProfile(
+  identifier: string,
+  context: PluginInvocationContextV1,
+  token?: string,
+): Promise<ProfileV1> {
+  if (token && token !== identifier) {
+    const { entries } = await searchUserEntries(token, 1, context);
+    const matched = entries.find(
+      ({ profile, uid }) => uid === identifier || profile.key.id === identifier || profile.handle === token,
+    );
+    if (matched) return matched.profile;
+  }
+  const { entries } = await searchUserEntries(identifier, 1, context);
+  const matched = entries.find(
+    ({ profile, uid }) => uid === identifier || profile.key.id === identifier || profile.handle === identifier,
+  );
+  if (!matched) fail("NotFound", "error.userNotFound", "Tieba user not found");
+  return matched.profile;
+}
+
+function mapThreads(
+  rows: unknown[],
+  forum?: string,
+  context?: PluginInvocationContextV1,
+  showChannel = true,
+): ThreadPreview[] {
+  const chinese = isChineseLocale(context);
   const posts = new Map<string, ThreadPreview>();
   for (const value of rows) {
     const thread = asObject(value);
     const tid = numericId(thread?.tid ?? thread?.id);
     if (!thread || !tid || posts.has(tid)) continue;
-    const title = text(thread.title ?? thread.thread_title).trim();
+    const title = decodeEntities(text(thread.title ?? thread.thread_title)).trim();
     const excerpt = thread.abstract ?? thread.thread_abstract ?? thread.content;
-    const summary = (text(excerpt) || asArray(excerpt).map((part) => text(asObject(part)?.text)).join("")).trim();
+    const summary = decodeEntities(
+      text(excerpt) || asArray(excerpt).map((part) => text(asObject(part)?.text)).join(""),
+    ).trim();
     const forumInfo = asObject(thread.forum_info);
+    const forumName = decodeEntities(forum ?? text(thread.forum_name ?? thread.fname ?? forumInfo?.name)).trim();
     const media = threadMedia(thread, tid);
     const parts = [title && "<b>" + escapeHtml(title) + "</b>", summary && escapeHtml(summary).replace(/\n/g, "<br>")];
-    const post: PostV1 = {
+    const repliesCount = numberOrUndefined(thread.reply_num ?? thread.post_num);
+    const favouritesCount = numberOrUndefined(thread.agree_num ?? thread.like_num);
+    const flags = [
+      isTrue(thread.is_top) ? (chinese ? "置顶" : "Pinned") : "",
+      isTrue(thread.is_good) ? (chinese ? "精品" : "Featured") : "",
+      isTrue(thread.is_notice) ? (chinese ? "公告" : "Notice") : "",
+    ].filter(Boolean);
+    const badge = flags.join(" · ");
+    const badgeIcon: HostIconV1 = isTrue(thread.is_top) || isTrue(thread.is_good) ? "Featured" : "Info";
+    const authorSubtitle = repliesCount === undefined
+      ? ""
+      : chinese
+        ? repliesCount + " 条回复"
+        : repliesCount + (repliesCount === 1 ? " reply" : " replies");
+    const post = {
       key: key(tid),
       author: mapUser(thread.author ?? thread.user ?? thread),
+      authorSubtitle,
       createdAt: postTime(thread.create_time ?? thread.time ?? thread.last_time_int),
       content: { format: "html", value: parts.filter(Boolean).join("<br>") || " " },
       detailType: "post",
       url: threadUrl(tid),
       media,
-      repliesCount: numberOrUndefined(thread.reply_num ?? thread.post_num),
-      favouritesCount: numberOrUndefined(thread.agree_num ?? thread.like_num),
-      sourceChannel: forumChannel(forum ?? text(thread.forum_name ?? thread.fname ?? forumInfo?.name),
-        thread.forum_id ?? thread.fid ?? forumInfo?.id),
+      repliesCount,
+      favouritesCount,
+      actions: favouritesCount !== undefined ? [{ action: "Favourite", enabled: false, count: favouritesCount }] : undefined,
+      sourceChannel: showChannel ? forumChannel(forumName, thread.forum_id ?? thread.fid ?? forumInfo?.id) : undefined,
       sourceLanguages: LANGUAGE,
-    };
-    const lastActivity = isoFromEpoch(thread.last_time_int) ?? isoFromEpoch(thread.last_time) ??
-      parseTiebaTime(text(thread.last_time)) ?? isoFromEpoch(thread.create_time ?? thread.time);
-    posts.set(tid, { post, title, summary, lastActivity: lastActivity ?? new Date(0).toISOString() });
+    } as PostV1;
+    posts.set(tid, {
+      post,
+      badge: badge || undefined,
+      badgeIcon: badge ? badgeIcon : undefined,
+    });
   }
   return [...posts.values()];
 }
 
-function threadPost({ post }: ThreadPreview): TimelineItemV1 {
-  return { type: "post", post };
-}
-
-function threadFeed({ post, title, summary, lastActivity }: ThreadPreview): TimelineItemV1 {
-  const heading = decodeEntities(title);
-  const preview = decodeEntities(summary).replace(/\s+/g, " ").trim();
-  const shortened = Array.from(preview).slice(0, 88).join("");
-  const description = [
-    post.repliesCount === undefined ? "" : post.repliesCount + " 条回复",
-    heading && preview !== heading ? shortened + (shortened.length < preview.length ? "…" : "") : "",
-  ].filter(Boolean).join(" · ");
-  const source = {
-    name: [post.author?.displayName, post.sourceChannel?.name].filter(Boolean).join(" · ") || "百度贴吧",
-    iconUrl: post.author?.avatarUrl,
-    iconIsAvatar: Boolean(post.author?.avatarUrl),
-  };
+function threadPost({ post, badge, badgeIcon }: ThreadPreview): TimelineItemV1 {
+  if (!badge) return { type: "post", post };
   return {
-    type: "feed",
-    feed: {
-      url: threadUrl(post.key.id),
-      createdAt: lastActivity,
-      title: heading || shortened || "贴吧帖子",
-      source,
-      description: description ? { format: "plain", value: description } : undefined,
-      media: post.media?.find(({ type }) => type === "image"),
-      target: { type: "post", key: post.key },
-      sourceLanguages: LANGUAGE,
+    type: "post",
+    post,
+    presentation: {
+      message: {
+        key: key("badge:" + post.key.id),
+        createdAt: post.createdAt,
+        icon: badgeIcon ?? "Info",
+        text: badge,
+        target: { type: "post", key: post.key },
+      },
     },
   };
 }
@@ -570,51 +802,75 @@ function mapUser(value: unknown, accountId?: string): ProfileV1 | undefined {
   const user = asObject(value);
   if (!user) return undefined;
   const name = text(user.user_name ?? user.name ?? user.un).trim();
-  const display = text(user.show_nickname || user.name_show || user.name_nickname || user.user_nickname).trim();
-  const id = accountId ?? name;
+  const display = decodeEntities(text(user.show_nickname || user.name_show || user.name_nickname || user.user_nickname)).trim();
+  const uid = numericId(user.uid ?? user.id ?? user.user_id);
+  const id = accountId ?? (name || uid);
   if (!id) return undefined;
   return {
     key: key(id),
-    handle: name || id,
-    displayName: display || name || id,
+    handle: name || uid || id,
+    displayName: display || name || uid || id,
     avatarUrl: avatarUrl(text(user.portrait_url || user.portrait)),
-    description: text(user.intro) ? { format: "plain", value: text(user.intro) } : undefined,
+    description: text(user.intro) ? { format: "plain", value: decodeEntities(text(user.intro)).trim() } : undefined,
     followersCount: numberOrUndefined(user.fans_num),
     url: name ? TIEBA_ORIGIN + "/home/main?un=" + encodeURIComponent(name) : undefined,
+    entityToken: accountId && name && accountId !== name ? name : undefined,
   };
 }
 
 async function loadPostDetail(id: string, context: PluginInvocationContextV1): Promise<PostV1> {
   const ref = postRef(id);
-  if (!ref) fail("NotFound", "找不到这篇帖子");
+  if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
   if (ref.pid && ref.parent) {
     const page = await loadSubfloors(ref.tid, ref.parent.pid, ref.offset ?? 0, context);
     const floor = page.floors.find(({ pid }) => pid === ref.pid);
-    if (floor) return mapFloor(floor, ref.tid, id, ref.parent);
-    fail("NotFound", "找不到这条楼中楼回复");
+    if (floor) return mapFloor(floor, ref.tid, id, ref.parent, undefined, context);
+    fail("NotFound", "error.subfloorNotFound", "Reply not found");
   }
   let offset = ref.offset ?? 0;
   for (let attempt = 0; attempt < 4; attempt++) {
-    const page = await loadFloors(ref.tid, offset, context);
+    const page = await loadFloors(ref.tid, offset, context, Boolean(ref.seeLz));
     const floor = ref.pid ? page.floors.find(({ pid }) => pid === ref.pid) : firstFloor(page.floors);
-    if (floor) return mapMainPost(floor, ref.tid, id, page.forum ?? "", ref.pid ? undefined : page.repliesCount, context);
+    if (floor) {
+      return mapMainPost(
+        floor,
+        ref.tid,
+        id,
+        page.forum ?? "",
+        ref.pid ? undefined : page.repliesCount,
+        ref.pid ? undefined : page.favouritesCount,
+        context,
+      );
+    }
     // Existing reply keys did not carry the offset.
     if (ref.offset !== undefined || page.nextOffset === undefined) break;
     offset = page.nextOffset;
   }
-  fail("NotFound", "找不到这条帖子或回复");
+  fail("NotFound", "error.postOrReplyNotFound", "Post or reply not found");
 }
 
 function firstFloor(floors: Floor[]): Floor {
   const floor = floors.find(({ index }) => index === 1);
-  if (!floor) fail("NotFound", "楼主的正文暂不可用");
+  if (!floor) fail("NotFound", "error.mainFloorUnavailable", "Original post content is temporarily unavailable");
   return floor;
 }
 
-async function mapMainPost(floor: Floor, tid: string, id: string, forum: string,
-  repliesCount: number | undefined, context: PluginInvocationContextV1): Promise<PostV1> {
-  const post = mapFloor(floor, tid, id, undefined, forum);
+async function mapMainPost(
+  floor: Floor,
+  tid: string,
+  id: string,
+  forum: string,
+  repliesCount: number | undefined,
+  favouritesCount: number | undefined,
+  context: PluginInvocationContextV1,
+): Promise<PostV1> {
+  const post = mapFloor(floor, tid, id, undefined, forum, context);
   if (repliesCount !== undefined) post.repliesCount = repliesCount;
+  const likes = favouritesCount ?? floor.favouritesCount;
+  if (likes !== undefined) {
+    post.favouritesCount = likes;
+    post.actions = [{ action: "Favourite", enabled: false, count: likes }];
+  }
   if (floor.media.some(({ type }) => type === "image" || type === "gif")) {
     const originals = await loadOriginalImages(tid, floor.pid, context).catch(() => []);
     if (originals.length) post.media = [...originals, ...floor.media.filter(({ type }) => type === "video")];
@@ -622,19 +878,48 @@ async function mapMainPost(floor: Floor, tid: string, id: string, forum: string,
   return post;
 }
 
-async function loadFloors(tid: string, offset: number, context: PluginInvocationContextV1): Promise<FloorPage> {
-  const path = "/mo/q/pb?kz=" + tid + "&pn=" + (offset || 1);
+async function loadFloors(
+  tid: string,
+  offset: number,
+  context: PluginInvocationContextV1,
+  seeLz = false,
+): Promise<FloorPage> {
+  const path = "/mo/q/pb?kz=" + tid + "&pn=" + offset + (seeLz ? "&see_lz=1" : "");
   if (offset === 0) {
     const html = (await requestSite(path, context, true)).body;
     const floors = parseFloors(html);
-    if (!floors.length) fail("NotFound", "这篇帖子已删除、受限或暂时无法查看");
+    if (!floors.length) {
+      fail("NotFound", "error.threadUnavailable", "This thread has been deleted, restricted, or is temporarily unavailable");
+    }
     const info = asObject(inlineJson(html, /\bpage:\s*(?=\{"req_num":)/));
-    const forum = text(inlineJson(html, /\bforum_name:\s*(?=")/));
+    const forum = decodeEntities(text(inlineJson(html, /\bforum_name:\s*(?=")/))).trim();
     const thread = asObject(inlineJson(html, /\bthreadInfo:\s*(?=\{)/));
-    return { floors, nextOffset: nextFloorOffset(info, offset), forum, repliesCount: numberOrUndefined(thread?.reply_num) };
+    const opLevel = positiveInt(asObject(thread?.author)?.level_id);
+    const opAuthorId = floors.find(({ index }) => index === 1)?.author?.key.id;
+    rememberThreadOp(tid, opAuthorId, opLevel ? String(opLevel) : undefined);
+    applyThreadOpInfo(tid, floors);
+    return {
+      floors,
+      nextOffset: nextFloorOffset(info, offset),
+      pageSize: positiveInt(info?.page_size) ?? 30,
+      totalPage: positiveInt(info?.total_page) ?? 1,
+      forum,
+      repliesCount: numberOrUndefined(thread?.reply_num),
+      favouritesCount: numberOrUndefined(thread?.agree_num ?? thread?.like_num),
+    };
   }
   const data = await requestData(path + "&is_ajax=1", context);
-  return { floors: parseFloors(text(data.html)), nextOffset: nextFloorOffset(asObject(data.page), offset), forum: "", repliesCount: undefined };
+  const info = asObject(data.page);
+  const floors = parseFloors(text(data.html));
+  applyThreadOpInfo(tid, floors);
+  return {
+    floors,
+    nextOffset: nextFloorOffset(info, offset),
+    pageSize: positiveInt(info?.page_size) ?? 30,
+    totalPage: positiveInt(info?.total_page) ?? 1,
+    forum: "",
+    repliesCount: undefined,
+  };
 }
 
 async function loadSubfloors(tid: string, parent: string, offset: number, context: PluginInvocationContextV1): Promise<FloorPage> {
@@ -642,8 +927,10 @@ async function loadSubfloors(tid: string, parent: string, offset: number, contex
   const info = asObject(data.page);
   const current = positiveInt(info?.current_page) ?? 1;
   const total = positiveInt(info?.total_page) ?? 1;
+  const floors = parseFloors(text(data.floor_html), true);
+  applyThreadOpInfo(tid, floors);
   return {
-    floors: parseFloors(text(data.floor_html), true),
+    floors,
     nextOffset: current < total && current + 1 > offset ? current + 1 : undefined,
   };
 }
@@ -675,7 +962,7 @@ function nextFloorOffset(page: JsonObject | undefined, requested: number): numbe
   return current < total && next > requested ? next : undefined;
 }
 
-function parseFloors(html: string, nested = false): Floor[] {
+function parseFloors(html: string, nested = false, allowMissingPid = false): Floor[] {
   const className = nested ? "j_list_item_floor" : "j_post_list_item";
   const starts = [...html.matchAll(/<li\b[^>]*>/gi)].filter((match) =>
     attribute(match[0], "class").split(/\s+/).includes(className));
@@ -683,45 +970,112 @@ function parseFloors(html: string, nested = false): Floor[] {
   for (const [index, start] of starts.entries()) {
     const body = html.slice(start.index + start[0].length, starts[index + 1]?.index);
     const info = parseJsonObject(attribute(start[0], "data-info"));
-    const pid = numericId(info?.pid ?? attribute(start[0], nested ? "pid" : "tid"));
+    const pid = numericId(info?.pid ?? attribute(start[0], nested ? "pid" : "tid")) ??
+      (nested && allowMissingPid ? "preview-" + index : undefined);
     if (!pid) continue;
     const content = classContent(body, nested ? "span" : "div", nested ? "floor_content" : "content");
+    const headerHtml = nested
+      ? body.split(/<span\b[^>]*class=["'][^"']*\bfloor_content\b/i)[0]
+      : body.split(/<div\b[^>]*class=["'][^"']*\bcontent\b/i)[0];
     const media = floorMedia(content, pid);
+    const userNameText = nested ? stripTags(classContent(body, "a", "user_name")).trim().replace(/[:：]$/, "") : "";
     const author = mapUser({
-      name: info?.un,
-      name_show: info?.name_show ?? (nested ? stripTags(classContent(body, "a", "user_name")).trim().replace(/[:：]$/, "") : undefined),
+      name: info?.un || (nested ? userNameText : undefined),
+      name_show: info?.name_show ?? (userNameText || undefined),
       portrait: info?.portrait,
     });
+    const floorNum = positiveInt(info?.floor_num ?? attribute(start[0], "fn")) ?? 0;
+    const levelMatch = /<span\b[^>]*class=["'][^"']*\blevel\b[^"']*["'][^>]*>\s*(\d+)\s*<\/span>/i.exec(headerHtml);
+    const isLz = (!nested && floorNum === 1) || /\b(?:j_floor_lz|floor_lz_icon)\b/i.test(headerHtml);
+    const isBawu = /\bbawu_manager\b/i.test(headerHtml);
+    const panelTag = nested ? "" : classTag(body, "div", "j_floor_panel")?.[0] ?? "";
+    const repliesCount = nested ? undefined : numberOrUndefined(attribute(panelTag, "data-list-count"));
+    const panelHtml = !nested && repliesCount && repliesCount > 0 ? classContent(body, "div", "j_floor_panel") : "";
+    const subfloorPreviews = panelHtml ? parseFloors(panelHtml, true, true).slice(0, 2) : undefined;
     floors.push({
       pid,
-      index: positiveInt(info?.floor_num ?? attribute(start[0], "fn")) ?? 0,
+      index: floorNum,
       author,
       title: stripTags(classContent(body, "div", "post_title_embed")).trim(),
       content: displayFloorContent(content),
       time: stripTags(classContent(body, "span", "list_item_time")).trim(),
       media,
-      repliesCount: nested ? undefined : numberOrUndefined(attribute(classTag(body, "div", "j_floor_panel")?.[0] ?? "", "data-list-count")),
+      repliesCount,
+      level: levelMatch?.[1],
+      isLz,
+      isBawu,
+      subfloorPreviews: subfloorPreviews?.length ? subfloorPreviews : undefined,
     });
   }
   return floors;
 }
 
-function mapFloor(floor: Floor, tid: string, id: string, parent?: ParentFloor, forum?: string): PostV1 {
+function floorItem(floor: Floor, tid: string, id: string, context: PluginInvocationContextV1): TimelineItemV1 {
+  const post = { ...mapFloor(floor, tid, id, undefined, undefined, context), replyTo: undefined };
+  const count = floor.repliesCount;
+  if (!post.target || !count) return { type: "post", post };
+
+  const chinese = isChineseLocale(context);
+  const lines = (floor.subfloorPreviews ?? []).map((sub) => {
+    const name = sub.author?.displayName || sub.author?.handle || (chinese ? "贴吧用户" : "Tieba user");
+    const plain = stripTags(sub.content.replace(/<br\s*\/?>/gi, " ")).replace(/\s+/g, " ").trim();
+    const chars = Array.from(plain);
+    const snippet = chars.slice(0, 60).join("") + (chars.length > 60 ? "…" : "");
+    return "<b>" + escapeHtml(name) + "</b>" + (snippet ? ": " + escapeHtml(snippet) : "");
+  });
+  lines.push(chinese ? "查看 " + count + " 条回复 ›" : (count === 1 ? "View 1 reply ›" : "View " + count + " replies ›"));
+  return {
+    type: "post",
+    post,
+    presentation: {
+      quotes: [{
+        key: key("subfloor-preview:" + id),
+        createdAt: post.createdAt,
+        content: { format: "html", value: "<blockquote>" + lines.join("<br>") + "</blockquote>" },
+        target: post.target,
+        sourceLanguages: LANGUAGE,
+      }],
+    },
+  };
+}
+
+function mapFloor(
+  floor: Floor,
+  tid: string,
+  id: string,
+  parent?: ParentFloor,
+  forum?: string,
+  context?: PluginInvocationContextV1,
+): PostV1 {
   const thread = !postRef(id)?.pid;
+  const chinese = isChineseLocale(context);
   const title = thread && floor.title ? "<b>" + escapeHtml(floor.title) + "</b><br>" : "";
+  const authorSubtitle = [
+    !parent && floor.index > 1 ? (chinese ? floor.index + "楼" : "#" + floor.index) : "",
+    floor.isLz ? (chinese ? "楼主" : "OP") : "",
+    floor.isBawu ? (chinese ? "吧务" : "Mod") : "",
+    floor.level ? "Lv." + floor.level : "",
+  ].filter(Boolean).join(" · ");
+  const hasThread = !thread && !parent && !id.startsWith("replies:") && floor.repliesCount;
+  const target: NavigationTargetV1 | undefined = hasThread
+    ? { type: "post", key: key("replies:" + id) }
+    : undefined;
+  const html = (title + floor.content).trim() || " ";
   return {
     key: key(id),
     author: floor.author,
+    authorSubtitle,
     createdAt: parseTiebaTime(floor.time) ?? postTime(),
-    content: { format: "html", value: (title + floor.content).trim() || " " },
+    content: { format: "html", value: html },
     media: floor.media,
     detailType: "post",
+    target,
     url: thread ? threadUrl(tid) : threadUrl(tid) + "?pid=" + (parent?.pid ?? floor.pid) + "#" + floor.pid,
     replyTo: thread ? undefined : key(parent?.key ?? tid),
     repliesCount: floor.repliesCount,
     sourceChannel: forumChannel(forum ?? ""),
     sourceLanguages: LANGUAGE,
-  };
+  } as PostV1;
 }
 
 function floorMedia(html: string, pid: string): MediaV1[] {
@@ -754,6 +1108,15 @@ function floorMedia(html: string, pid: string): MediaV1[] {
   return items;
 }
 
+function sanitizeTiebaHref(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const resolved = trimmed.startsWith("/") && !trimmed.startsWith("//")
+    ? TIEBA_ORIGIN + trimmed
+    : trimmed;
+  return httpsUrl(resolved);
+}
+
 function displayFloorContent(html: string): string {
   // Render regular photos in Flare's native media gallery. Keep small inline emoji in the text.
   return html
@@ -767,7 +1130,12 @@ function displayFloorContent(html: string): string {
       return "";
     })
     .replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/\bhref=(["'])(\/[^/"'][^"']*)\1/gi, (_link, quote: string, path: string) => "href=" + quote + TIEBA_ORIGIN + path + quote)
+    .replace(/<a\b[^>]*>/gi, (tag) => {
+      const safe = sanitizeTiebaHref(attribute(tag, "href"));
+      const stripped = tag.replace(/\s+href\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+      if (!safe) return stripped;
+      return stripped.replace(/>$/, ' href="' + escapeHtml(safe) + '">');
+    })
     .trim();
 }
 
@@ -819,7 +1187,7 @@ function pagePosition(page: PageRequestV1, first = 1): { batch: number; skip: nu
   const batch = Number(match?.[1]);
   const skip = Number(match?.[2] ?? 0);
   if (page.direction !== "older" || !Number.isSafeInteger(batch) || !Number.isSafeInteger(skip)) {
-    fail("Validation", "分页位置无效，请刷新后重试");
+    fail("Validation", "error.pageCursorInvalid", "Invalid pagination cursor. Please refresh and try again.");
   }
   return { batch, skip };
 }
@@ -831,7 +1199,8 @@ function pageRows<T>(
   hasMore = false,
   nextBatch = position.batch + 1,
 ): PageV1<T> {
-  const items = rows.slice(position.skip, position.skip + page.limit);
+  const limit = Math.max(0, page.limit);
+  const items = rows.slice(position.skip, position.skip + limit);
   const end = position.skip + items.length;
   const olderCursor = end < rows.length
     ? position.batch + ":" + end
@@ -841,23 +1210,26 @@ function pageRows<T>(
 
 type ParentFloor = { pid: string; key: string; offset: number };
 
-function postRef(id: string): { tid: string; pid?: string; offset?: number; parent?: ParentFloor } | undefined {
+function postRef(id: string): { tid: string; pid?: string; offset?: number; parent?: ParentFloor; seeLz?: boolean } | undefined {
   const thread = /^t?(\d+)$/.exec(id);
   if (thread) return { tid: thread[1] };
-  const reply = /^p(\d+)_(\d+)(?:_(\d+)(?:_(\d+)_(\d+))?)?$/.exec(id);
+  const reply = /^(?:replies:)?p(\d+)_(\d+)(?:_(\d+)(?:_(\d+)_(\d+))?)?(_lz)?$/.exec(id);
   if (!reply) return undefined;
-  const [, tid, pid, offset, parent, parentOffset] = reply;
+  const [, tid, pid, offset, parent, parentOffset, lz] = reply;
   const parentPage = Number(parentOffset);
   return {
     tid,
     pid,
     offset: numberOrUndefined(offset),
-    parent: parent ? { pid: parent, offset: parentPage, key: replyKey(tid, parent, parentPage) } : undefined,
+    parent: parent ? { pid: parent, offset: parentPage, key: replyKey(tid, parent, parentPage, undefined, Boolean(lz)) } : undefined,
+    seeLz: Boolean(lz),
   };
 }
 
-function replyKey(tid: string, pid: string, offset: number, parent?: ParentFloor): string {
-  return "p" + tid + "_" + pid + "_" + offset + (parent ? "_" + parent.pid + "_" + parent.offset : "");
+function replyKey(tid: string, pid: string, offset: number, parent?: ParentFloor, seeLz = false): string {
+  return "p" + tid + "_" + pid + "_" + offset +
+    (parent ? "_" + parent.pid + "_" + parent.offset : "") +
+    (seeLz && !parent ? "_lz" : "");
 }
 
 function key(id: string): EntityKeyV1 {
@@ -878,7 +1250,10 @@ function httpsUrl(value: string): string | undefined {
     .replace(/^http:\/\//i, "https://")
     .replace(/^https:\/\/[a-z0-9-]+\.hiphotos\.baidu\.com\//i, "https://imgsrc.baidu.com/")
     .replace(/^https:\/\/tb\.himg\.baidu\.com\//i, "https://himg.bdimg.com/");
-  return /^https:\/\/[a-z0-9.-]+(?::\d+)?(?:[/?#]|$)/i.test(url) && !/[\s<>"']/.test(url) ? url : undefined;
+  if (/^https:\/\/[^/?#]*@/i.test(url)) return undefined;
+  return /^https:\/\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d+)?(?:[/?#]|$)/i.test(url) && !/[\s<>"']/.test(url)
+    ? url
+    : undefined;
 }
 
 function avatarUrl(portrait: string): string | undefined {
@@ -894,15 +1269,17 @@ async function requestSite(path: string, context: PluginInvocationContextV1, htm
 async function requestData(path: string, context: PluginInvocationContextV1): Promise<JsonObject> {
   const response = await requestSite(path, context);
   const root = parseJsonObject(response.body);
-  if (!root) fail("InvalidResponse", "贴吧返回了无法读取的页面");
+  if (!root) fail("InvalidResponse", "error.pageUnreadable", "Tieba returned an unreadable page");
   const code = root.no ?? root.errno;
   if (code !== undefined && Number(code) !== 0) {
     const message = text(root.error || root.errmsg);
-    if (/not logined|未登录|没有登录|请登录/i.test(message)) fail("AuthenticationRequired", "请登录贴吧后重试");
-    fail("Remote", message || "贴吧接口暂不可用");
+    if (/not logined|未登录|没有登录|请登录/i.test(message)) {
+      fail("AuthenticationRequired", "error.loginRequired", "Please sign in to Tieba and try again");
+    }
+    failRemoteMessage("Remote", message, "error.apiUnavailable", "Tieba API is temporarily unavailable");
   }
   const data = asObject(root.data);
-  if (!data) fail("InvalidResponse", "贴吧返回的数据不完整");
+  if (!data) fail("InvalidResponse", "error.incompleteData", "Tieba returned incomplete data");
   return data;
 }
 
@@ -931,17 +1308,49 @@ async function hostRequest(url: string, cookies: TiebaCookie[], html = false,
       },
     });
   } catch (error) {
-    if (asObject(error)?.code === "host.unavailable") fail("Network", "暂时无法连接贴吧");
+    if (asObject(error)?.code === "host.unavailable") {
+      fail("Network", "error.networkUnavailable", "Temporarily unable to connect to Tieba");
+    }
     throw error;
   }
 }
 
+function retryAfterSecondsFromHeaders(headers: Record<string, string[] | string>): number | undefined {
+  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === "retry-after");
+  const value = entry?.[1];
+  const raw = (Array.isArray(value) ? value[0] : value)?.trim();
+  if (!raw) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Math.ceil(Number(raw));
+    return seconds > 0 ? Math.min(seconds, 3600) : undefined;
+  }
+  const targetMs = Date.parse(raw);
+  if (!Number.isFinite(targetMs)) return undefined;
+  const delta = Math.ceil((targetMs - Date.now()) / 1000);
+  return delta > 0 ? Math.min(delta, 3600) : undefined;
+}
+
 function requireStatus(response: HttpResponseV1) {
-  if (response.status === 401) fail("AuthenticationRequired", "请重新登录贴吧");
-  if (response.status === 403) fail("Remote", "百度安全验证拦截了请求，请稍后重试");
-  if (response.status === 404) fail("NotFound", "贴吧页面不存在");
-  if (response.status === 429) fail("RateLimited", "贴吧请求过于频繁，请稍后重试");
-  if (response.status < 200 || response.status >= 300) fail("Remote", "贴吧暂时无法返回数据");
+  if (response.status === 401) {
+    fail("AuthenticationRequired", "error.reloginRequired", "Please sign in to Tieba again");
+  }
+  if (response.status === 403) {
+    fail("Remote", "error.securityVerification", "Request blocked by Baidu security verification. Please try again later.");
+  }
+  if (response.status === 404) {
+    fail("NotFound", "error.pageNotFound", "Tieba page not found");
+  }
+  if (response.status === 429) {
+    const retryAfterSeconds = retryAfterSecondsFromHeaders(response.headers);
+    throw flare.error({
+      code: "RateLimited",
+      message: { key: "error.rateLimited", fallback: "Too many requests to Tieba. Please try again later." },
+      retryAfterSeconds,
+    });
+  }
+  if (response.status < 200 || response.status >= 300) {
+    fail("Remote", "error.serverUnavailable", "Tieba is temporarily unable to return data");
+  }
 }
 
 function parseJsonObject(body: string): JsonObject | undefined {
@@ -977,6 +1386,10 @@ function isTrue(value: unknown): boolean {
   return value === true || value === 1 || value === "1" || value === "true";
 }
 
+function isChineseLocale(context?: PluginInvocationContextV1): boolean {
+  return context?.locale ? context.locale.toLowerCase().startsWith("zh") : true;
+}
+
 function postTime(value?: unknown): string {
   return isoFromEpoch(value) ?? new Date().toISOString();
 }
@@ -1001,27 +1414,37 @@ function isoFromEpoch(value: unknown): string | undefined {
   return parsed > 0 && Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
-function parseTiebaTime(value: string): string | undefined {
+function parseTiebaTime(value: string, nowMs = Date.now()): string | undefined {
   const source = value.trim();
   if (!source) return undefined;
-  const now = new Date(Date.now() + 8 * 60 * 60 * 1000);
-  const year = now.getUTCFullYear();
-  const month = now.getUTCMonth() + 1;
-  const day = now.getUTCDate();
-  let match = /^今天\s*(\d{1,2}):(\d{2})$/.exec(source);
+  if (source === "刚刚") return new Date(nowMs).toISOString();
+  let match = /^(\d+)\s*秒前$/.exec(source);
+  if (match) return new Date(nowMs - Number(match[1]) * 1000).toISOString();
+  match = /^(\d+)\s*分钟前$/.exec(source);
+  if (match) return new Date(nowMs - Number(match[1]) * 60 * 1000).toISOString();
+  match = /^(\d+)\s*小时前$/.exec(source);
+  if (match) return new Date(nowMs - Number(match[1]) * 3600 * 1000).toISOString();
+  match = /^(\d+)\s*天前$/.exec(source);
+  if (match) return new Date(nowMs - Number(match[1]) * 86400 * 1000).toISOString();
+
+  const shanghaiNow = new Date(nowMs + 8 * 60 * 60 * 1000);
+  const year = shanghaiNow.getUTCFullYear();
+  const month = shanghaiNow.getUTCMonth() + 1;
+  const day = shanghaiNow.getUTCDate();
+  match = /^今天\s*(\d{1,2}):(\d{2})$/.exec(source);
   if (match) {
     return isoShanghai(year, month, day, Number(match[1]), Number(match[2]));
   }
-  match = /^昨天\s*(\d{1,2}):(\d{2})$/.exec(source);
+  match = /^(昨天|前天)\s*(\d{1,2}):(\d{2})$/.exec(source);
   if (match) {
     const previous = new Date(Date.UTC(year, month - 1, day));
-    previous.setUTCDate(previous.getUTCDate() - 1);
+    previous.setUTCDate(previous.getUTCDate() - (match[1] === "前天" ? 2 : 1));
     return isoShanghai(
       previous.getUTCFullYear(),
       previous.getUTCMonth() + 1,
       previous.getUTCDate(),
-      Number(match[1]),
       Number(match[2]),
+      Number(match[3]),
     );
   }
   match = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(source);
@@ -1036,13 +1459,16 @@ function parseTiebaTime(value: string): string | undefined {
   }
   match = /^(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(source);
   if (match) {
-    return isoShanghai(
-      year,
-      Number(match[1]),
-      Number(match[2]),
-      Number(match[3] ?? 0),
-      Number(match[4] ?? 0),
-    );
+    const m = Number(match[1]);
+    const d = Number(match[2]);
+    const h = Number(match[3] ?? 0);
+    const min = Number(match[4] ?? 0);
+    let candidate = isoShanghai(year, m, d, h, min);
+    const parsedMs = candidate ? Date.parse(candidate) : NaN;
+    if (Number.isFinite(parsedMs) && parsedMs - nowMs > 86400 * 1000) {
+      candidate = isoShanghai(year - 1, m, d, h, min);
+    }
+    return candidate;
   }
   return undefined;
 }
@@ -1053,7 +1479,10 @@ function isoShanghai(
   day: number,
   hour: number,
   minute: number,
-): string {
+): string | undefined {
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return undefined;
+  }
   return (
     String(year) +
     "-" +
@@ -1073,13 +1502,37 @@ function pad2(value: number): string {
 }
 
 function decodeEntities(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&#0*39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&");
+  return value.replace(
+    /&(#x[0-9a-fA-F]+|#\d+|quot|apos|amp|lt|gt|nbsp|mdash|ndash|hellip|ldquo|rdquo|lsquo|rsquo|middot);/g,
+    (entity, token: string) => {
+      if (token[0] === "#") {
+        const code = token[1] === "x" || token[1] === "X"
+          ? parseInt(token.slice(2), 16)
+          : parseInt(token.slice(1), 10);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+          return entity;
+        }
+        return String.fromCodePoint(code);
+      }
+      switch (token) {
+        case "quot": return '"';
+        case "apos": return "'";
+        case "amp": return "&";
+        case "lt": return "<";
+        case "gt": return ">";
+        case "nbsp": return " ";
+        case "mdash": return "—";
+        case "ndash": return "–";
+        case "hellip": return "…";
+        case "ldquo": return "“";
+        case "rdquo": return "”";
+        case "lsquo": return "‘";
+        case "rsquo": return "’";
+        case "middot": return "·";
+        default: return entity;
+      }
+    },
+  );
 }
 
 function escapeHtml(value: string): string {
@@ -1094,6 +1547,24 @@ function stripTags(value: string): string {
   return decodeEntities(value.replace(/<[^>]*>/g, ""));
 }
 
-function fail(code: PluginErrorCodeV1, message: string): never {
-  throw flare.error({ code, message: { value: message } });
+function fail(
+  code: PluginErrorCodeV1,
+  key: string,
+  fallback: string,
+  args?: Record<string, string>,
+): never {
+  throw flare.error({ code, message: args ? { key, fallback, args } : { key, fallback } });
+}
+
+function failRemoteMessage(
+  code: PluginErrorCodeV1,
+  remoteMessage: string,
+  fallbackKey: string,
+  fallbackMessage: string,
+): never {
+  const clean = remoteMessage.trim();
+  if (clean) {
+    fail(code, "error.remoteDetail", clean, { message: clean });
+  }
+  fail(code, fallbackKey, fallbackMessage);
 }

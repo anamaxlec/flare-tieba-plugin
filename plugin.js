@@ -168,12 +168,31 @@
     "X-Requested-With": "XMLHttpRequest"
   };
   var CAPABILITIES = {
+    "flare.datasource.account-capabilities/v1": ["negotiate"],
     "flare.datasource.timeline/v1": ["page"],
     "flare.datasource.tab-catalog/v1": ["page"],
-    "flare.datasource.post/v1": ["detail", "context"],
+    "flare.datasource.post/v1": ["detail", "context", "contextTabs", "contextPage"],
     "flare.datasource.search/v1": ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
     "flare.datasource.profile/v1": ["byId", "byHandle"]
   };
+  var THREAD_OP_INFO = /* @__PURE__ */ new Map();
+  function rememberThreadOp(tid, authorId, level) {
+    if (!authorId && !level) return;
+    if (THREAD_OP_INFO.size >= 200) {
+      const oldest = THREAD_OP_INFO.keys().next().value;
+      if (oldest !== void 0) THREAD_OP_INFO.delete(oldest);
+    }
+    THREAD_OP_INFO.set(tid, { authorId, level });
+  }
+  function applyThreadOpInfo(tid, floors) {
+    const info = THREAD_OP_INFO.get(tid);
+    if (!info) return;
+    for (const floor of floors) {
+      const sameOp = Boolean(info.authorId && floor.author?.key.id === info.authorId);
+      if (sameOp) floor.isLz = true;
+      if (!floor.level && info.level && (floor.index === 1 || sameOp)) floor.level = info.level;
+    }
+  }
   defineFlareSocialPlugin({
     detector: {
       detect({ origin }) {
@@ -213,13 +232,19 @@
       }
     },
     capabilities: {
+      accountCapabilities: {
+        async negotiate(_request, context) {
+          if (context.scope === "account") await readCookies(context);
+          return { capabilities: CAPABILITIES };
+        }
+      },
       timeline: {
         async page(request, context) {
           const { timelineId, page } = request;
           if (timelineId === "hot") return pageRows(await hotTopics(context), page);
-          if (timelineId === "recommend") return loadRecommendations(page, context, true);
+          if (timelineId === "recommend") return loadRecommendations(page, context);
           const forum = text(request.parameters.kw || page.parameters.kw || timelineId.match(/^forum:(.+)$/)?.[1]).trim();
-          if (!forum) fail("Unsupported", "\u627E\u4E0D\u5230\u6B64\u65F6\u95F4\u7EBF\u5BF9\u5E94\u7684\u8D34\u5427");
+          if (!forum) fail("Unsupported", "error.timelineForumMissing", "No forum matches this timeline");
           return loadForum(forum, page, context);
         }
       },
@@ -253,9 +278,9 @@
           if (context.accountId === id) {
             const profile = await verifiedAccount(context.origin, await readCookies(context));
             if (profile?.key.id === id) return profile;
-            fail("AuthenticationRequired", "\u8D34\u5427\u767B\u5F55\u5DF2\u5931\u6548\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
+            fail("AuthenticationRequired", "error.sessionExpired", "Tieba session expired. Please sign in again.");
           }
-          return findProfile(id, context);
+          return findProfile(id, context, request.entityToken);
         },
         async byHandle({ handle }, context) {
           return findProfile(handle, context);
@@ -264,15 +289,80 @@
       post: {
         async detail({ key: { id } }, context) {
           const topicId = hotTopicId(id);
-          const post = topicId ? hotTopicPost(topicId, (await fetchHotTopic(topicId, 1, "0", context)).topic_info) : await loadPostDetail(id, context);
-          return { post };
+          if (!topicId) return { post: await loadPostDetail(id, context) };
+          const data = await fetchHotTopic(topicId, 1, "0", context);
+          const firstThreadTime = mapThreads(extractHotTopicThreads(data).threads, void 0, context)[0]?.post.createdAt;
+          return { post: hotTopicPost(topicId, data.topic_info, firstThreadTime) };
+        },
+        async contextTabs({ key: { id } }) {
+          if (hotTopicId(id)) {
+            return {
+              tabs: [{ id: "threads", title: { key: "contextTab.threads", fallback: "Related threads" } }]
+            };
+          }
+          const ref = postRef(id);
+          if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
+          if (ref.parent) return { tabs: [] };
+          if (ref.pid) {
+            return {
+              tabs: [{ id: "replies", title: { key: "contextTab.subfloors", fallback: "Replies" } }],
+              replyTabId: "replies"
+            };
+          }
+          const orderFilter = {
+            defaultOptionId: "asc",
+            options: [
+              { id: "asc", title: { key: "contextFilter.asc", fallback: "Oldest first" } },
+              { id: "desc", title: { key: "contextFilter.desc", fallback: "Newest first" } }
+            ]
+          };
+          return {
+            tabs: [
+              { id: "all", title: { key: "contextTab.all", fallback: "All replies" }, filter: orderFilter },
+              { id: "lz", title: { key: "contextTab.lz", fallback: "OP only" }, filter: orderFilter }
+            ],
+            replyTabId: "all"
+          };
+        },
+        async contextPage(request, context) {
+          const id = request.key.id;
+          const topicId = hotTopicId(id);
+          if (topicId) return loadHotTopic(topicId, request.page, context, false);
+          const ref = postRef(id);
+          if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
+          if (ref.parent) return { items: [], endReached: true };
+          const page = request.page;
+          if (ref.pid) {
+            const { batch: batch2, skip: skip2 } = pagePosition(page, 0);
+            const loaded2 = await loadSubfloors(ref.tid, ref.pid, batch2, context);
+            const parent = { pid: ref.pid, key: id, offset: ref.offset ?? 0 };
+            const items2 = loaded2.floors.map((floor) => ({
+              type: "post",
+              post: {
+                ...mapFloor(floor, ref.tid, replyKey(ref.tid, floor.pid, batch2, parent), parent, void 0, context),
+                replyTo: void 0
+              }
+            }));
+            return pageRows(items2, page, { batch: batch2, skip: skip2 }, loaded2.nextOffset !== void 0, loaded2.nextOffset);
+          }
+          const seeLz = request.tabId === "lz";
+          const desc = request.filterId === "desc";
+          if (desc) {
+            return loadDescendingThreadFloors(ref.tid, page, seeLz, context);
+          }
+          const { batch, skip } = pagePosition(page, 0);
+          const loaded = await loadFloors(ref.tid, batch, context, seeLz);
+          const items = loaded.floors.filter(({ index }) => index !== 1).map(
+            (floor) => floorItem(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, void 0, seeLz), context)
+          );
+          return pageRows(items, page, { batch, skip }, loaded.nextOffset !== void 0, loaded.nextOffset);
         },
         async context(request, context) {
           const id = request.key.id;
           const topicId = hotTopicId(id);
           if (topicId) return loadHotTopic(topicId, request.page, context);
           const ref = postRef(id);
-          if (!ref) fail("NotFound", "\u627E\u4E0D\u5230\u8FD9\u7BC7\u5E16\u5B50");
+          if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
           const page = request.page;
           const { batch, skip } = pagePosition(page, 0);
           const refresh = page.direction === "refresh";
@@ -282,20 +372,21 @@
           }
           const parent = ref.pid ? { pid: ref.pid, key: id, offset: ref.offset ?? 0 } : void 0;
           const loaded = await (parent ? loadSubfloors(ref.tid, parent.pid, batch, context) : loadFloors(ref.tid, batch, context));
-          const items = loaded.floors.filter(({ index }) => parent || index !== 1).map((floor) => ({
-            type: "post",
-            // The main floor is already a row in this page. Reply references make Flare repeat it above each reply.
-            post: { ...mapFloor(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, parent), parent), replyTo: void 0 }
-          }));
+          const items = loaded.floors.filter(({ index }) => parent || index !== 1).map((floor) => {
+            const floorId = replyKey(ref.tid, floor.pid, batch, parent);
+            return parent ? { type: "post", post: { ...mapFloor(floor, ref.tid, floorId, parent, void 0, context), replyTo: void 0 } } : floorItem(floor, ref.tid, floorId, context);
+          });
+          const limit = Math.max(1, page.limit);
+          const replyLimit = Math.max(0, limit - Number(refresh));
           const result = pageRows(
             items,
-            { ...page, limit: page.limit - Number(refresh) },
+            { ...page, limit: replyLimit },
             { batch, skip },
             loaded.nextOffset !== void 0,
             loaded.nextOffset
           );
           if (refresh) {
-            const post = parent ? await loadPostDetail(id, context) : await mapMainPost(firstFloor(loaded.floors), ref.tid, id, loaded.forum ?? "", loaded.repliesCount, context);
+            const post = parent ? await loadPostDetail(id, context) : await mapMainPost(firstFloor(loaded.floors), ref.tid, id, loaded.forum ?? "", loaded.repliesCount, loaded.favouritesCount, context);
             result.items?.unshift({ type: "post", post });
           }
           return result;
@@ -303,6 +394,32 @@
       }
     }
   });
+  async function loadDescendingThreadFloors(tid, page, seeLz, context) {
+    let pbOffset;
+    let skip = 0;
+    let loaded;
+    if (page.direction === "refresh") {
+      const first = await loadFloors(tid, 0, context, seeLz);
+      const totalPage = first.totalPage ?? 1;
+      const pageSize2 = first.pageSize ?? 30;
+      pbOffset = Math.max(0, (totalPage - 1) * pageSize2);
+      loaded = pbOffset === 0 ? first : await loadFloors(tid, pbOffset, context, seeLz);
+      while (pbOffset > 0 && loaded.floors.every(({ index }) => index === 1)) {
+        pbOffset = Math.max(0, pbOffset - pageSize2);
+        loaded = pbOffset === 0 ? first : await loadFloors(tid, pbOffset, context, seeLz);
+      }
+    } else {
+      const pos = pagePosition(page, 0);
+      pbOffset = pos.batch;
+      skip = pos.skip;
+      loaded = await loadFloors(tid, pbOffset, context, seeLz);
+    }
+    const pageSize = loaded.pageSize ?? 30;
+    const items = [...loaded.floors].reverse().filter(({ index }) => index !== 1).map((floor) => floorItem(floor, tid, replyKey(tid, floor.pid, pbOffset, void 0, seeLz), context));
+    const hasMore = pbOffset > 0;
+    const nextOffset = Math.max(0, pbOffset - pageSize);
+    return pageRows(items, page, { batch: pbOffset, skip }, hasMore, nextOffset);
+  }
   async function verifiedAccount(origin, cookies) {
     const response = await hostRequest(origin + ACCOUNT_PATH, cookies);
     if ([401, 403].includes(response.status)) return void 0;
@@ -324,7 +441,7 @@
     if (page.direction === "older") {
       const next = /^followed:(\d+)$/.exec(page.cursor ?? "");
       const batch = positiveInt(next?.[1]);
-      if (!batch || !cookies.length) fail("Validation", "\u5173\u6CE8\u5427\u7684\u5206\u9875\u4F4D\u7F6E\u65E0\u6548");
+      if (!batch || !cookies.length) fail("Validation", "error.followedCursorInvalid", "Followed forums pagination cursor is invalid");
       const followed = await loadFollowedPage(batch, context, cookies);
       return forumCatalog(followed.rows, [], followed.next);
     }
@@ -349,7 +466,7 @@
     requireStatus(response);
     const root = parseJsonObject(response.body);
     if (Number(root?.error_code) !== 0 || !Array.isArray(root?.like_forum)) {
-      fail("InvalidResponse", "\u8D34\u5427\u6CA1\u6709\u8FD4\u56DE\u5173\u6CE8\u5427\u5217\u8868");
+      fail("InvalidResponse", "error.followedListMissing", "Tieba did not return your followed forums");
     }
     return { rows: root.like_forum, hasMore: isTrue(root.like_forum_has_more) };
   }
@@ -357,7 +474,7 @@
     const profile = await verifiedAccount(context.origin, cookies);
     const portrait = profile?.avatarUrl?.match(/\/([\w.-]+)(?:[?#]|$)/)?.[1];
     if (!profile || profile.key.id !== context.accountId || !portrait) {
-      fail("AuthenticationRequired", "\u8BF7\u767B\u5F55\u8D34\u5427\u540E\u67E5\u770B\u5B8C\u6574\u5173\u6CE8\u5217\u8868");
+      fail("AuthenticationRequired", "error.followedAuthRequired", "Please sign in to Tieba to view your full followed forums list");
     }
     const query = {
       _client_type: "20",
@@ -373,10 +490,21 @@
     const root = parseJsonObject(response.body);
     const data = asObject(root?.data);
     if (Number(root?.error_code) !== 0 || !data || !Array.isArray(data.like)) {
-      fail("InvalidResponse", "\u8D34\u5427\u6CA1\u6709\u8FD4\u56DE\u5173\u6CE8\u5427\u7684\u5206\u9875\u6570\u636E");
+      fail("InvalidResponse", "error.followedPageMissing", "Tieba did not return followed forums pagination data");
     }
     const rows = data.like;
     return { rows, next: rows.length && isTrue(data.has_more) ? "followed:" + (batch + 1) : void 0 };
+  }
+  function forumTimelineId(name, forumId) {
+    if (forumId) return "forum-" + forumId;
+    let h1 = 2166136261;
+    let h2 = 2654435761;
+    for (let i = 0; i < name.length; i += 1) {
+      const code = name.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 16777619) >>> 0;
+      h2 = Math.imul(h2 + code, 2246822507) >>> 0;
+    }
+    return "forum-name-" + h1.toString(36) + "-" + h2.toString(36);
   }
   function forumCatalog(followed, recommended, cursor) {
     const seen = /* @__PURE__ */ new Set();
@@ -388,12 +516,12 @@
       const items = [];
       for (const value of forums) {
         const forum = asObject(value);
-        const name = text(forum?.forum_name ?? forum?.name).trim();
+        const name = decodeEntities(text(forum?.forum_name ?? forum?.name)).trim();
         if (!name || seen.has(name)) continue;
         seen.add(name);
         const forumId = numericId(forum?.forum_id ?? forum?.id);
         items.push({
-          id: forumId ? "forum-" + forumId : "forum",
+          id: forumTimelineId(name, forumId),
           title: { value: name + "\u5427" },
           icon: "List",
           parameters: { kw: name }
@@ -403,24 +531,36 @@
     }
     return { items: sections, olderCursor: cursor, endReached: cursor === void 0 };
   }
+  var hotTopicTimes = /* @__PURE__ */ new Map();
+  function rememberHotTopicTime(id, createdAt) {
+    if (hotTopicTimes.size >= 200) {
+      const oldest = hotTopicTimes.keys().next().value;
+      if (oldest !== void 0) hotTopicTimes.delete(oldest);
+    }
+    hotTopicTimes.set(id, createdAt);
+  }
   async function hotTopics(context) {
+    const chinese = isChineseLocale(context);
     const data = await requestData("/hottopic/browse/topicList", context);
     const entries = asArray(asObject(data.bang_topic)?.topic_list);
     return entries.flatMap((value) => {
       const topic = asObject(value);
       const id = numericId(topic?.topic_id);
-      const title = text(topic?.topic_name).trim();
+      const title = decodeEntities(text(topic?.topic_name)).trim();
       if (!topic || !id || !title) return [];
       const url = hotTopicUrl(id, title);
       const picture = httpsUrl(text(topic.topic_pic));
-      const summary = text(topic.topic_desc ?? topic.abstract);
+      const summary = decodeEntities(text(topic.topic_desc ?? topic.abstract)).trim();
+      const parsedTime = isoFromEpoch(topic.create_time ?? topic.update_time);
+      const createdAt = parsedTime ?? postTime();
+      if (parsedTime) rememberHotTopicTime(id, parsedTime);
       return [{
         type: "feed",
         feed: {
           url,
           title,
-          createdAt: postTime(topic.create_time),
-          source: { name: "\u8D34\u5427\u70ED\u8BAE" },
+          createdAt,
+          source: { name: chinese ? "\u8D34\u5427\u70ED\u8BAE" : "Tieba Hot" },
           target: { type: "post", key: key("hot:" + id) },
           description: summary ? { format: "plain", value: summary } : void 0,
           media: picture ? { id: "hot-" + id, type: "image", url: picture } : void 0,
@@ -438,68 +578,78 @@
   async function fetchHotTopic(id, batch, lastId, context) {
     const response = await requestSite("/c/f/hottopic/topicDetail?topic_id=" + id + "&is_share=1&is_new=1&pn=" + batch + "&rn=" + HOT_TOPIC_PAGE_SIZE + "&offset=" + (batch - 1) * HOT_TOPIC_PAGE_SIZE + "&last_id=" + lastId + "&_client_type=wap_smart", context);
     const data = parseJsonObject(response.body);
-    if (!data) fail("InvalidResponse", "\u8D34\u5427\u8FD4\u56DE\u4E86\u65E0\u6CD5\u8BFB\u53D6\u7684\u70ED\u8BAE\u8BDD\u9898");
+    if (!data) fail("InvalidResponse", "error.hotTopicUnreadable", "Tieba returned an unreadable hot topic");
     if (Number(data.error_code) !== 0) {
       const message = text(data.error_msg);
-      if (/不存在|已删除/.test(message)) fail("NotFound", message);
-      fail("Remote", message || "\u8D34\u5427\u70ED\u8BAE\u8BDD\u9898\u6682\u4E0D\u53EF\u7528");
+      if (/不存在|已删除/.test(message)) {
+        failRemoteMessage("NotFound", message, "error.hotTopicNotFound", "Tieba hot topic not found");
+      }
+      failRemoteMessage("Remote", message, "error.hotTopicUnavailable", "This Tieba hot topic is temporarily unavailable");
     }
     return data;
   }
-  function hotTopicPost(id, value) {
+  function extractHotTopicThreads(data, existingPinned = "0") {
+    const cards = asArray(data.area_card_list).flatMap((area) => asArray(asObject(area)?.card_data));
+    let featured = existingPinned;
+    const threads = cards.flatMap((value) => {
+      const card = asObject(value);
+      const thread = asObject(asObject(card?.data)?.thread_info) ?? (card?.card_type === "hot-thread" ? asObject(card.card_data) : void 0);
+      if (!thread) return [];
+      if (featured === "0" && card?.card_type === "common_thread") {
+        featured = numericId(thread.tid) ?? "0";
+      }
+      return [thread];
+    });
+    return { threads, featured };
+  }
+  function hotTopicPost(id, value, fallbackCreatedAt) {
     const topic = asObject(value);
-    const title = text(topic?.topic_name).trim();
-    if (!topic || numericId(topic.topic_id) !== id || !title) fail("NotFound", "\u627E\u4E0D\u5230\u8FD9\u4E2A\u8D34\u5427\u70ED\u8BAE\u8BDD\u9898");
-    const summary = text(topic.topic_desc).trim();
+    const title = decodeEntities(text(topic?.topic_name)).trim();
+    if (!topic || numericId(topic.topic_id) !== id || !title) {
+      fail("NotFound", "error.hotTopicNotFound", "Tieba hot topic not found");
+    }
+    const summary = decodeEntities(text(topic.topic_desc)).trim();
     const cover = httpsUrl(text(topic.topic_pic) || text(asObject(asArray(topic.media)[0])?.src_pic));
     const postId = "hot:" + id;
     return {
       key: key(postId),
-      createdAt: isoFromEpoch(topic.create_time) ?? (/* @__PURE__ */ new Date(0)).toISOString(),
+      createdAt: isoFromEpoch(topic.create_time ?? topic.update_time) ?? hotTopicTimes.get(id) ?? fallbackCreatedAt ?? postTime(),
       content: { format: "html", value: "<b>" + escapeHtml(title) + "</b>" + (summary ? "<br>" + escapeHtml(summary).replace(/\n/g, "<br>") : "") },
       url: hotTopicUrl(id, title),
       media: cover ? [{ type: "image", id: postId + "-cover", url: cover }] : void 0,
       sourceLanguages: LANGUAGE
     };
   }
-  async function loadHotTopic(id, page, context) {
+  async function loadHotTopic(id, page, context, includeRoot = true) {
     const cursor = /^(\d+):(\d+):(\d+):(\d+)$/.exec(page.direction === "refresh" ? "1:0:0:0" : page.cursor ?? "");
     const batch = Number(cursor?.[1]);
     const skip = Number(cursor?.[2]);
     if (!cursor || page.direction === "newer" || !Number.isSafeInteger(batch) || batch < 1 || !Number.isSafeInteger(skip)) {
-      fail("Validation", "\u70ED\u8BAE\u8BDD\u9898\u7684\u5206\u9875\u4F4D\u7F6E\u65E0\u6548");
+      fail("Validation", "error.hotTopicCursorInvalid", "Hot topic pagination cursor is invalid");
     }
     const [, , , lastId, pinnedId] = cursor;
     const data = await fetchHotTopic(id, batch, lastId, context);
-    const cards = asArray(data.area_card_list).flatMap((area) => asArray(asObject(area)?.card_data));
-    let featured = pinnedId;
-    const threads = cards.flatMap((value) => {
-      const card = asObject(value);
-      const thread = asObject(asObject(card?.data)?.thread_info) ?? (card?.card_type === "hot-thread" ? asObject(card.card_data) : void 0);
-      if (!thread) return [];
-      if (batch === 1 && featured === "0" && card?.card_type === "common_thread") {
-        featured = numericId(thread.tid) ?? "0";
-      }
-      return [thread];
-    });
-    const related = mapThreads(threads);
-    const rows = related.filter(({ post }) => batch === 1 || post.key.id !== featured).map(threadPost);
-    if (batch === 1) rows.unshift({ type: "post", post: hotTopicPost(id, data.topic_info) });
-    const items = rows.slice(skip, skip + page.limit);
+    const { threads, featured } = extractHotTopicThreads(data, batch === 1 ? pinnedId : "done");
+    const resolvedFeatured = batch === 1 ? featured : pinnedId;
+    const related = mapThreads(threads, void 0, context);
+    const rows = related.filter(({ post }) => batch === 1 || post.key.id !== resolvedFeatured).map(threadPost);
+    if (includeRoot && batch === 1) rows.unshift({ type: "post", post: hotTopicPost(id, data.topic_info, related[0]?.post.createdAt) });
+    const limit = Math.max(1, page.limit);
+    const items = rows.slice(skip, skip + limit);
     const end = skip + items.length;
     const nextId = numericId(threads[threads.length - 1]?.tid);
-    const olderCursor = end < rows.length ? [batch, end, lastId, featured].join(":") : isTrue(data.has_more) && nextId && nextId !== lastId ? [batch + 1, 0, nextId, featured].join(":") : void 0;
+    const olderCursor = end < rows.length ? [batch, end, lastId, resolvedFeatured].join(":") : isTrue(data.has_more) && nextId && nextId !== lastId ? [batch + 1, 0, nextId, resolvedFeatured].join(":") : void 0;
     return { items, olderCursor, endReached: olderCursor === void 0 };
   }
   async function recommendedPosts(batch, context) {
     const data = await requestData("/mo/q/recommend?pn=" + batch, context);
     const rows = [...asArray(data.hot_thread_list), ...asArray(data.video_thread_list)];
-    return { items: mapThreads(rows), hasMore: rows.length > 0 };
+    return { items: mapThreads(rows, void 0, context), hasMore: rows.length > 0 };
   }
-  async function loadRecommendations(page, context, compact = false) {
+  async function loadRecommendations(page, context) {
     const position = pagePosition(page);
     const { items, hasMore } = await recommendedPosts(position.batch, context);
-    return pageRows(items.map(compact ? threadFeed : threadPost), page, position, hasMore);
+    return pageRows(items.map(threadPost), page, position, hasMore);
   }
   async function loadForum(forum, page, context) {
     const position = pagePosition(page, 0);
@@ -508,37 +658,48 @@
     const html = response.body;
     const list = inlineJson(html, /\bthread_list:\s*(?=\[)/);
     if (!Array.isArray(list)) {
-      if (/本吧暂不开放|该吧不存在|此吧不存在/.test(html)) fail("NotFound", "\u8FD9\u4E2A\u8D34\u5427\u6682\u4E0D\u53EF\u7528");
-      fail("InvalidResponse", "\u8D34\u5427\u6CA1\u6709\u8FD4\u56DE\u5E16\u5B50\u5217\u8868");
+      if (/本吧暂不开放|该吧不存在|此吧不存在/.test(html)) {
+        fail("NotFound", "error.forumUnavailable", "This Tieba forum is temporarily unavailable");
+      }
+      fail("InvalidResponse", "error.forumThreadsMissing", "Tieba did not return a thread list");
     }
     const info = asObject(inlineJson(html, /\bpage:\s*(?=\{"req_num":)/));
     const size = positiveInt(info?.page_size) ?? 30;
     const offset = numberOrUndefined(info?.offset) ?? position.batch;
     const next = offset + size;
     const hasMore = list.length > 0 && next < (positiveInt(info?.total_page) ?? 1) * size && next > position.batch;
-    return pageRows(mapThreads(list, forum).map(threadFeed), page, position, hasMore, next);
+    return pageRows(mapThreads(list, forum, context, false).map(threadPost), page, position, hasMore, next);
   }
   async function loadPostSearch({ query, page }, context) {
     const word = query.trim();
     if (!word) return { items: [], endReached: true };
     const position = pagePosition(page);
+    const chinese = isChineseLocale(context);
     const suffix = "?word=" + encodeURIComponent(word) + "&pn=" + position.batch;
     const data = await requestData("/mo/q/search/thread" + suffix, context);
-    const posts = mapThreads(asArray(data.post_list)).map(threadPost);
+    const posts = mapThreads(asArray(data.post_list), void 0, context).map(threadPost);
     if (position.batch === 1) {
       const forums = await requestData("/mo/q/search/forum" + suffix, context).catch(() => void 0);
       const forum = asObject(forums?.exactMatch);
-      const name = text(forum?.forum_name);
+      const name = decodeEntities(text(forum?.forum_name)).trim();
       if (name) {
         const image = httpsUrl(text(forum?.avatar));
+        const intro = decodeEntities(text(forum?.intro ?? forum?.slogan)).trim();
+        const concerns = text(forum?.concern_num).trim();
+        const totalPosts = text(forum?.post_num).trim();
+        const stats = [
+          concerns ? chinese ? "\u5173\u6CE8 " + concerns : concerns + " followers" : "",
+          totalPosts ? chinese ? "\u5E16\u5B50 " + totalPosts : totalPosts + " posts" : ""
+        ].filter(Boolean).join(" \xB7 ");
+        const descriptionText = [stats, intro].filter(Boolean).join("\n");
         posts.unshift({
           type: "feed",
           feed: {
             url: TIEBA_ORIGIN + "/mo/q/frs?kw=" + encodeURIComponent(name),
             title: name + "\u5427",
-            description: { format: "plain", value: text(forum?.intro ?? forum?.slogan) },
-            createdAt: postTime(),
-            source: { name: "\u767E\u5EA6\u8D34\u5427" },
+            description: descriptionText ? { format: "plain", value: descriptionText } : void 0,
+            createdAt: postTime(forum?.create_time),
+            source: { name: chinese ? "\u767E\u5EA6\u8D34\u5427" : "Baidu Tieba" },
             media: image ? { id: "forum-" + name, type: "image", url: image } : void 0,
             sourceLanguages: LANGUAGE
           }
@@ -547,81 +708,99 @@
     }
     return pageRows(posts, page, position, isTrue(data.has_more));
   }
-  async function searchUsers(query, batch, context) {
+  async function searchUserEntries(query, batch, context) {
     const data = await requestData("/mo/q/search/user?word=" + encodeURIComponent(query) + "&pn=" + batch, context);
     const unique = /* @__PURE__ */ new Map();
     for (const value of [data.exactMatch, ...asArray(data.fuzzyMatch)]) {
-      const user = mapUser(value);
-      if (user) unique.set(user.key.id, user);
+      const raw = asObject(value);
+      const user = mapUser(raw);
+      if (user) {
+        unique.set(user.key.id, { profile: user, uid: numericId(raw?.id ?? raw?.uid ?? raw?.user_id) });
+      }
     }
-    return { users: [...unique.values()], hasMore: isTrue(data.has_more) };
+    return { entries: [...unique.values()], hasMore: isTrue(data.has_more) };
   }
-  async function findProfile(handle, context) {
-    const { users } = await searchUsers(handle, 1, context);
-    const profile = users.find((user) => user.key.id === handle || user.handle === handle);
-    if (!profile) fail("NotFound", "\u627E\u4E0D\u5230\u8FD9\u4F4D\u5427\u53CB");
-    return profile;
+  async function searchUsers(query, batch, context) {
+    const { entries, hasMore } = await searchUserEntries(query, batch, context);
+    return { users: entries.map(({ profile }) => profile), hasMore };
   }
-  function mapThreads(rows, forum) {
+  async function findProfile(identifier, context, token) {
+    if (token && token !== identifier) {
+      const { entries: entries2 } = await searchUserEntries(token, 1, context);
+      const matched2 = entries2.find(
+        ({ profile, uid }) => uid === identifier || profile.key.id === identifier || profile.handle === token
+      );
+      if (matched2) return matched2.profile;
+    }
+    const { entries } = await searchUserEntries(identifier, 1, context);
+    const matched = entries.find(
+      ({ profile, uid }) => uid === identifier || profile.key.id === identifier || profile.handle === identifier
+    );
+    if (!matched) fail("NotFound", "error.userNotFound", "Tieba user not found");
+    return matched.profile;
+  }
+  function mapThreads(rows, forum, context, showChannel = true) {
+    const chinese = isChineseLocale(context);
     const posts = /* @__PURE__ */ new Map();
     for (const value of rows) {
       const thread = asObject(value);
       const tid = numericId(thread?.tid ?? thread?.id);
       if (!thread || !tid || posts.has(tid)) continue;
-      const title = text(thread.title ?? thread.thread_title).trim();
+      const title = decodeEntities(text(thread.title ?? thread.thread_title)).trim();
       const excerpt = thread.abstract ?? thread.thread_abstract ?? thread.content;
-      const summary = (text(excerpt) || asArray(excerpt).map((part) => text(asObject(part)?.text)).join("")).trim();
+      const summary = decodeEntities(
+        text(excerpt) || asArray(excerpt).map((part) => text(asObject(part)?.text)).join("")
+      ).trim();
       const forumInfo = asObject(thread.forum_info);
+      const forumName = decodeEntities(forum ?? text(thread.forum_name ?? thread.fname ?? forumInfo?.name)).trim();
       const media = threadMedia(thread, tid);
       const parts = [title && "<b>" + escapeHtml(title) + "</b>", summary && escapeHtml(summary).replace(/\n/g, "<br>")];
+      const repliesCount = numberOrUndefined(thread.reply_num ?? thread.post_num);
+      const favouritesCount = numberOrUndefined(thread.agree_num ?? thread.like_num);
+      const flags = [
+        isTrue(thread.is_top) ? chinese ? "\u7F6E\u9876" : "Pinned" : "",
+        isTrue(thread.is_good) ? chinese ? "\u7CBE\u54C1" : "Featured" : "",
+        isTrue(thread.is_notice) ? chinese ? "\u516C\u544A" : "Notice" : ""
+      ].filter(Boolean);
+      const badge = flags.join(" \xB7 ");
+      const badgeIcon = isTrue(thread.is_top) || isTrue(thread.is_good) ? "Featured" : "Info";
+      const authorSubtitle = repliesCount === void 0 ? "" : chinese ? repliesCount + " \u6761\u56DE\u590D" : repliesCount + (repliesCount === 1 ? " reply" : " replies");
       const post = {
         key: key(tid),
         author: mapUser(thread.author ?? thread.user ?? thread),
+        authorSubtitle,
         createdAt: postTime(thread.create_time ?? thread.time ?? thread.last_time_int),
         content: { format: "html", value: parts.filter(Boolean).join("<br>") || " " },
         detailType: "post",
         url: threadUrl(tid),
         media,
-        repliesCount: numberOrUndefined(thread.reply_num ?? thread.post_num),
-        favouritesCount: numberOrUndefined(thread.agree_num ?? thread.like_num),
-        sourceChannel: forumChannel(
-          forum ?? text(thread.forum_name ?? thread.fname ?? forumInfo?.name),
-          thread.forum_id ?? thread.fid ?? forumInfo?.id
-        ),
+        repliesCount,
+        favouritesCount,
+        actions: favouritesCount !== void 0 ? [{ action: "Favourite", enabled: false, count: favouritesCount }] : void 0,
+        sourceChannel: showChannel ? forumChannel(forumName, thread.forum_id ?? thread.fid ?? forumInfo?.id) : void 0,
         sourceLanguages: LANGUAGE
       };
-      const lastActivity = isoFromEpoch(thread.last_time_int) ?? isoFromEpoch(thread.last_time) ?? parseTiebaTime(text(thread.last_time)) ?? isoFromEpoch(thread.create_time ?? thread.time);
-      posts.set(tid, { post, title, summary, lastActivity: lastActivity ?? (/* @__PURE__ */ new Date(0)).toISOString() });
+      posts.set(tid, {
+        post,
+        badge: badge || void 0,
+        badgeIcon: badge ? badgeIcon : void 0
+      });
     }
     return [...posts.values()];
   }
-  function threadPost({ post }) {
-    return { type: "post", post };
-  }
-  function threadFeed({ post, title, summary, lastActivity }) {
-    const heading = decodeEntities(title);
-    const preview = decodeEntities(summary).replace(/\s+/g, " ").trim();
-    const shortened = Array.from(preview).slice(0, 88).join("");
-    const description = [
-      post.repliesCount === void 0 ? "" : post.repliesCount + " \u6761\u56DE\u590D",
-      heading && preview !== heading ? shortened + (shortened.length < preview.length ? "\u2026" : "") : ""
-    ].filter(Boolean).join(" \xB7 ");
-    const source = {
-      name: [post.author?.displayName, post.sourceChannel?.name].filter(Boolean).join(" \xB7 ") || "\u767E\u5EA6\u8D34\u5427",
-      iconUrl: post.author?.avatarUrl,
-      iconIsAvatar: Boolean(post.author?.avatarUrl)
-    };
+  function threadPost({ post, badge, badgeIcon }) {
+    if (!badge) return { type: "post", post };
     return {
-      type: "feed",
-      feed: {
-        url: threadUrl(post.key.id),
-        createdAt: lastActivity,
-        title: heading || shortened || "\u8D34\u5427\u5E16\u5B50",
-        source,
-        description: description ? { format: "plain", value: description } : void 0,
-        media: post.media?.find(({ type }) => type === "image"),
-        target: { type: "post", key: post.key },
-        sourceLanguages: LANGUAGE
+      type: "post",
+      post,
+      presentation: {
+        message: {
+          key: key("badge:" + post.key.id),
+          createdAt: post.createdAt,
+          icon: badgeIcon ?? "Info",
+          text: badge,
+          target: { type: "post", key: post.key }
+        }
       }
     };
   }
@@ -661,73 +840,116 @@
     const user = asObject(value);
     if (!user) return void 0;
     const name = text(user.user_name ?? user.name ?? user.un).trim();
-    const display = text(user.show_nickname || user.name_show || user.name_nickname || user.user_nickname).trim();
-    const id = accountId ?? name;
+    const display = decodeEntities(text(user.show_nickname || user.name_show || user.name_nickname || user.user_nickname)).trim();
+    const uid = numericId(user.uid ?? user.id ?? user.user_id);
+    const id = accountId ?? (name || uid);
     if (!id) return void 0;
     return {
       key: key(id),
-      handle: name || id,
-      displayName: display || name || id,
+      handle: name || uid || id,
+      displayName: display || name || uid || id,
       avatarUrl: avatarUrl(text(user.portrait_url || user.portrait)),
-      description: text(user.intro) ? { format: "plain", value: text(user.intro) } : void 0,
+      description: text(user.intro) ? { format: "plain", value: decodeEntities(text(user.intro)).trim() } : void 0,
       followersCount: numberOrUndefined(user.fans_num),
-      url: name ? TIEBA_ORIGIN + "/home/main?un=" + encodeURIComponent(name) : void 0
+      url: name ? TIEBA_ORIGIN + "/home/main?un=" + encodeURIComponent(name) : void 0,
+      entityToken: accountId && name && accountId !== name ? name : void 0
     };
   }
   async function loadPostDetail(id, context) {
     const ref = postRef(id);
-    if (!ref) fail("NotFound", "\u627E\u4E0D\u5230\u8FD9\u7BC7\u5E16\u5B50");
+    if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
     if (ref.pid && ref.parent) {
       const page = await loadSubfloors(ref.tid, ref.parent.pid, ref.offset ?? 0, context);
       const floor = page.floors.find(({ pid }) => pid === ref.pid);
-      if (floor) return mapFloor(floor, ref.tid, id, ref.parent);
-      fail("NotFound", "\u627E\u4E0D\u5230\u8FD9\u6761\u697C\u4E2D\u697C\u56DE\u590D");
+      if (floor) return mapFloor(floor, ref.tid, id, ref.parent, void 0, context);
+      fail("NotFound", "error.subfloorNotFound", "Reply not found");
     }
     let offset = ref.offset ?? 0;
     for (let attempt = 0; attempt < 4; attempt++) {
-      const page = await loadFloors(ref.tid, offset, context);
+      const page = await loadFloors(ref.tid, offset, context, Boolean(ref.seeLz));
       const floor = ref.pid ? page.floors.find(({ pid }) => pid === ref.pid) : firstFloor(page.floors);
-      if (floor) return mapMainPost(floor, ref.tid, id, page.forum ?? "", ref.pid ? void 0 : page.repliesCount, context);
+      if (floor) {
+        return mapMainPost(
+          floor,
+          ref.tid,
+          id,
+          page.forum ?? "",
+          ref.pid ? void 0 : page.repliesCount,
+          ref.pid ? void 0 : page.favouritesCount,
+          context
+        );
+      }
       if (ref.offset !== void 0 || page.nextOffset === void 0) break;
       offset = page.nextOffset;
     }
-    fail("NotFound", "\u627E\u4E0D\u5230\u8FD9\u6761\u5E16\u5B50\u6216\u56DE\u590D");
+    fail("NotFound", "error.postOrReplyNotFound", "Post or reply not found");
   }
   function firstFloor(floors) {
     const floor = floors.find(({ index }) => index === 1);
-    if (!floor) fail("NotFound", "\u697C\u4E3B\u7684\u6B63\u6587\u6682\u4E0D\u53EF\u7528");
+    if (!floor) fail("NotFound", "error.mainFloorUnavailable", "Original post content is temporarily unavailable");
     return floor;
   }
-  async function mapMainPost(floor, tid, id, forum, repliesCount, context) {
-    const post = mapFloor(floor, tid, id, void 0, forum);
+  async function mapMainPost(floor, tid, id, forum, repliesCount, favouritesCount, context) {
+    const post = mapFloor(floor, tid, id, void 0, forum, context);
     if (repliesCount !== void 0) post.repliesCount = repliesCount;
+    const likes = favouritesCount ?? floor.favouritesCount;
+    if (likes !== void 0) {
+      post.favouritesCount = likes;
+      post.actions = [{ action: "Favourite", enabled: false, count: likes }];
+    }
     if (floor.media.some(({ type }) => type === "image" || type === "gif")) {
       const originals = await loadOriginalImages(tid, floor.pid, context).catch(() => []);
       if (originals.length) post.media = [...originals, ...floor.media.filter(({ type }) => type === "video")];
     }
     return post;
   }
-  async function loadFloors(tid, offset, context) {
-    const path = "/mo/q/pb?kz=" + tid + "&pn=" + (offset || 1);
+  async function loadFloors(tid, offset, context, seeLz = false) {
+    const path = "/mo/q/pb?kz=" + tid + "&pn=" + offset + (seeLz ? "&see_lz=1" : "");
     if (offset === 0) {
       const html = (await requestSite(path, context, true)).body;
-      const floors = parseFloors(html);
-      if (!floors.length) fail("NotFound", "\u8FD9\u7BC7\u5E16\u5B50\u5DF2\u5220\u9664\u3001\u53D7\u9650\u6216\u6682\u65F6\u65E0\u6CD5\u67E5\u770B");
-      const info = asObject(inlineJson(html, /\bpage:\s*(?=\{"req_num":)/));
-      const forum = text(inlineJson(html, /\bforum_name:\s*(?=")/));
+      const floors2 = parseFloors(html);
+      if (!floors2.length) {
+        fail("NotFound", "error.threadUnavailable", "This thread has been deleted, restricted, or is temporarily unavailable");
+      }
+      const info2 = asObject(inlineJson(html, /\bpage:\s*(?=\{"req_num":)/));
+      const forum = decodeEntities(text(inlineJson(html, /\bforum_name:\s*(?=")/))).trim();
       const thread = asObject(inlineJson(html, /\bthreadInfo:\s*(?=\{)/));
-      return { floors, nextOffset: nextFloorOffset(info, offset), forum, repliesCount: numberOrUndefined(thread?.reply_num) };
+      const opLevel = positiveInt(asObject(thread?.author)?.level_id);
+      const opAuthorId = floors2.find(({ index }) => index === 1)?.author?.key.id;
+      rememberThreadOp(tid, opAuthorId, opLevel ? String(opLevel) : void 0);
+      applyThreadOpInfo(tid, floors2);
+      return {
+        floors: floors2,
+        nextOffset: nextFloorOffset(info2, offset),
+        pageSize: positiveInt(info2?.page_size) ?? 30,
+        totalPage: positiveInt(info2?.total_page) ?? 1,
+        forum,
+        repliesCount: numberOrUndefined(thread?.reply_num),
+        favouritesCount: numberOrUndefined(thread?.agree_num ?? thread?.like_num)
+      };
     }
     const data = await requestData(path + "&is_ajax=1", context);
-    return { floors: parseFloors(text(data.html)), nextOffset: nextFloorOffset(asObject(data.page), offset), forum: "", repliesCount: void 0 };
+    const info = asObject(data.page);
+    const floors = parseFloors(text(data.html));
+    applyThreadOpInfo(tid, floors);
+    return {
+      floors,
+      nextOffset: nextFloorOffset(info, offset),
+      pageSize: positiveInt(info?.page_size) ?? 30,
+      totalPage: positiveInt(info?.total_page) ?? 1,
+      forum: "",
+      repliesCount: void 0
+    };
   }
   async function loadSubfloors(tid, parent, offset, context) {
     const data = await requestData("/mo/q/flr?kz=" + tid + "&pid=" + parent + "&pnum=" + (offset || 1), context);
     const info = asObject(data.page);
     const current = positiveInt(info?.current_page) ?? 1;
     const total = positiveInt(info?.total_page) ?? 1;
+    const floors = parseFloors(text(data.floor_html), true);
+    applyThreadOpInfo(tid, floors);
     return {
-      floors: parseFloors(text(data.floor_html), true),
+      floors,
       nextOffset: current < total && current + 1 > offset ? current + 1 : void 0
     };
   }
@@ -756,45 +978,98 @@
     const next = current * (positiveInt(page?.page_size) ?? 30);
     return current < total && next > requested ? next : void 0;
   }
-  function parseFloors(html, nested = false) {
+  function parseFloors(html, nested = false, allowMissingPid = false) {
     const className = nested ? "j_list_item_floor" : "j_post_list_item";
     const starts = [...html.matchAll(/<li\b[^>]*>/gi)].filter((match) => attribute(match[0], "class").split(/\s+/).includes(className));
     const floors = [];
     for (const [index, start] of starts.entries()) {
       const body = html.slice(start.index + start[0].length, starts[index + 1]?.index);
       const info = parseJsonObject(attribute(start[0], "data-info"));
-      const pid = numericId(info?.pid ?? attribute(start[0], nested ? "pid" : "tid"));
+      const pid = numericId(info?.pid ?? attribute(start[0], nested ? "pid" : "tid")) ?? (nested && allowMissingPid ? "preview-" + index : void 0);
       if (!pid) continue;
       const content = classContent(body, nested ? "span" : "div", nested ? "floor_content" : "content");
+      const headerHtml = nested ? body.split(/<span\b[^>]*class=["'][^"']*\bfloor_content\b/i)[0] : body.split(/<div\b[^>]*class=["'][^"']*\bcontent\b/i)[0];
       const media = floorMedia(content, pid);
+      const userNameText = nested ? stripTags(classContent(body, "a", "user_name")).trim().replace(/[:：]$/, "") : "";
       const author = mapUser({
-        name: info?.un,
-        name_show: info?.name_show ?? (nested ? stripTags(classContent(body, "a", "user_name")).trim().replace(/[:：]$/, "") : void 0),
+        name: info?.un || (nested ? userNameText : void 0),
+        name_show: info?.name_show ?? (userNameText || void 0),
         portrait: info?.portrait
       });
+      const floorNum = positiveInt(info?.floor_num ?? attribute(start[0], "fn")) ?? 0;
+      const levelMatch = /<span\b[^>]*class=["'][^"']*\blevel\b[^"']*["'][^>]*>\s*(\d+)\s*<\/span>/i.exec(headerHtml);
+      const isLz = !nested && floorNum === 1 || /\b(?:j_floor_lz|floor_lz_icon)\b/i.test(headerHtml);
+      const isBawu = /\bbawu_manager\b/i.test(headerHtml);
+      const panelTag = nested ? "" : classTag(body, "div", "j_floor_panel")?.[0] ?? "";
+      const repliesCount = nested ? void 0 : numberOrUndefined(attribute(panelTag, "data-list-count"));
+      const panelHtml = !nested && repliesCount && repliesCount > 0 ? classContent(body, "div", "j_floor_panel") : "";
+      const subfloorPreviews = panelHtml ? parseFloors(panelHtml, true, true).slice(0, 2) : void 0;
       floors.push({
         pid,
-        index: positiveInt(info?.floor_num ?? attribute(start[0], "fn")) ?? 0,
+        index: floorNum,
         author,
         title: stripTags(classContent(body, "div", "post_title_embed")).trim(),
         content: displayFloorContent(content),
         time: stripTags(classContent(body, "span", "list_item_time")).trim(),
         media,
-        repliesCount: nested ? void 0 : numberOrUndefined(attribute(classTag(body, "div", "j_floor_panel")?.[0] ?? "", "data-list-count"))
+        repliesCount,
+        level: levelMatch?.[1],
+        isLz,
+        isBawu,
+        subfloorPreviews: subfloorPreviews?.length ? subfloorPreviews : void 0
       });
     }
     return floors;
   }
-  function mapFloor(floor, tid, id, parent, forum) {
+  function floorItem(floor, tid, id, context) {
+    const post = { ...mapFloor(floor, tid, id, void 0, void 0, context), replyTo: void 0 };
+    const count = floor.repliesCount;
+    if (!post.target || !count) return { type: "post", post };
+    const chinese = isChineseLocale(context);
+    const lines = (floor.subfloorPreviews ?? []).map((sub) => {
+      const name = sub.author?.displayName || sub.author?.handle || (chinese ? "\u8D34\u5427\u7528\u6237" : "Tieba user");
+      const plain = stripTags(sub.content.replace(/<br\s*\/?>/gi, " ")).replace(/\s+/g, " ").trim();
+      const chars = Array.from(plain);
+      const snippet = chars.slice(0, 60).join("") + (chars.length > 60 ? "\u2026" : "");
+      return "<b>" + escapeHtml(name) + "</b>" + (snippet ? ": " + escapeHtml(snippet) : "");
+    });
+    lines.push(chinese ? "\u67E5\u770B " + count + " \u6761\u56DE\u590D \u203A" : count === 1 ? "View 1 reply \u203A" : "View " + count + " replies \u203A");
+    return {
+      type: "post",
+      post,
+      presentation: {
+        quotes: [{
+          key: key("subfloor-preview:" + id),
+          createdAt: post.createdAt,
+          content: { format: "html", value: "<blockquote>" + lines.join("<br>") + "</blockquote>" },
+          target: post.target,
+          sourceLanguages: LANGUAGE
+        }]
+      }
+    };
+  }
+  function mapFloor(floor, tid, id, parent, forum, context) {
     const thread = !postRef(id)?.pid;
+    const chinese = isChineseLocale(context);
     const title = thread && floor.title ? "<b>" + escapeHtml(floor.title) + "</b><br>" : "";
+    const authorSubtitle = [
+      !parent && floor.index > 1 ? chinese ? floor.index + "\u697C" : "#" + floor.index : "",
+      floor.isLz ? chinese ? "\u697C\u4E3B" : "OP" : "",
+      floor.isBawu ? chinese ? "\u5427\u52A1" : "Mod" : "",
+      floor.level ? "Lv." + floor.level : ""
+    ].filter(Boolean).join(" \xB7 ");
+    const hasThread = !thread && !parent && !id.startsWith("replies:") && floor.repliesCount;
+    const target = hasThread ? { type: "post", key: key("replies:" + id) } : void 0;
+    const html = (title + floor.content).trim() || " ";
     return {
       key: key(id),
       author: floor.author,
+      authorSubtitle,
       createdAt: parseTiebaTime(floor.time) ?? postTime(),
-      content: { format: "html", value: (title + floor.content).trim() || " " },
+      content: { format: "html", value: html },
       media: floor.media,
       detailType: "post",
+      target,
       url: thread ? threadUrl(tid) : threadUrl(tid) + "?pid=" + (parent?.pid ?? floor.pid) + "#" + floor.pid,
       replyTo: thread ? void 0 : key(parent?.key ?? tid),
       repliesCount: floor.repliesCount,
@@ -831,12 +1106,23 @@
     }
     return items;
   }
+  function sanitizeTiebaHref(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) return void 0;
+    const resolved = trimmed.startsWith("/") && !trimmed.startsWith("//") ? TIEBA_ORIGIN + trimmed : trimmed;
+    return httpsUrl(resolved);
+  }
   function displayFloorContent(html) {
     return html.replace(/<(script|style|video)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<a\b[^>]*\bdata-vhsrc=[^>]*>[\s\S]*?<\/a>/gi, "").replace(/<div\b[^>]*class=["'][^"']*\bj_videoFootDownBtn\b[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, "").replace(/<div\b[^>]*class=["'][^"']*\bpb_less_imgs\b[^"']*["'][^>]*>[\s\S]*$/i, "").replace(/<img\b[^>]*>/gi, (tag) => {
       const src = httpsUrl(attribute(tag, "src"));
       if (src && /\/tb\/editor\//i.test(src)) return '<img src="' + escapeHtml(src) + '" alt="' + escapeHtml(attribute(tag, "alt")) + '">';
       return "";
-    }).replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/\bhref=(["'])(\/[^/"'][^"']*)\1/gi, (_link, quote, path) => "href=" + quote + TIEBA_ORIGIN + path + quote).trim();
+    }).replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/<a\b[^>]*>/gi, (tag) => {
+      const safe = sanitizeTiebaHref(attribute(tag, "href"));
+      const stripped = tag.replace(/\s+href\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+      if (!safe) return stripped;
+      return stripped.replace(/>$/, ' href="' + escapeHtml(safe) + '">');
+    }).trim();
   }
   function classTag(html, tag, name) {
     return [...html.matchAll(new RegExp("<" + tag + "\\b[^>]*>", "gi"))].find((match) => attribute(match[0], "class").split(/\s+/).includes(name));
@@ -884,12 +1170,13 @@
     const batch = Number(match?.[1]);
     const skip = Number(match?.[2] ?? 0);
     if (page.direction !== "older" || !Number.isSafeInteger(batch) || !Number.isSafeInteger(skip)) {
-      fail("Validation", "\u5206\u9875\u4F4D\u7F6E\u65E0\u6548\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
+      fail("Validation", "error.pageCursorInvalid", "Invalid pagination cursor. Please refresh and try again.");
     }
     return { batch, skip };
   }
   function pageRows(rows, page, position = pagePosition(page), hasMore = false, nextBatch = position.batch + 1) {
-    const items = rows.slice(position.skip, position.skip + page.limit);
+    const limit = Math.max(0, page.limit);
+    const items = rows.slice(position.skip, position.skip + limit);
     const end = position.skip + items.length;
     const olderCursor = end < rows.length ? position.batch + ":" + end : hasMore ? String(nextBatch) : void 0;
     return { items, olderCursor, endReached: olderCursor === void 0 };
@@ -897,19 +1184,20 @@
   function postRef(id) {
     const thread = /^t?(\d+)$/.exec(id);
     if (thread) return { tid: thread[1] };
-    const reply = /^p(\d+)_(\d+)(?:_(\d+)(?:_(\d+)_(\d+))?)?$/.exec(id);
+    const reply = /^(?:replies:)?p(\d+)_(\d+)(?:_(\d+)(?:_(\d+)_(\d+))?)?(_lz)?$/.exec(id);
     if (!reply) return void 0;
-    const [, tid, pid, offset, parent, parentOffset] = reply;
+    const [, tid, pid, offset, parent, parentOffset, lz] = reply;
     const parentPage = Number(parentOffset);
     return {
       tid,
       pid,
       offset: numberOrUndefined(offset),
-      parent: parent ? { pid: parent, offset: parentPage, key: replyKey(tid, parent, parentPage) } : void 0
+      parent: parent ? { pid: parent, offset: parentPage, key: replyKey(tid, parent, parentPage, void 0, Boolean(lz)) } : void 0,
+      seeLz: Boolean(lz)
     };
   }
-  function replyKey(tid, pid, offset, parent) {
-    return "p" + tid + "_" + pid + "_" + offset + (parent ? "_" + parent.pid + "_" + parent.offset : "");
+  function replyKey(tid, pid, offset, parent, seeLz = false) {
+    return "p" + tid + "_" + pid + "_" + offset + (parent ? "_" + parent.pid + "_" + parent.offset : "") + (seeLz && !parent ? "_lz" : "");
   }
   function key(id) {
     return { id, host: TIEBA_HOST };
@@ -922,7 +1210,8 @@
   }
   function httpsUrl(value) {
     const url = decodeEntities(value).trim().replace(/^\/\//, "https://").replace(/^http:\/\//i, "https://").replace(/^https:\/\/[a-z0-9-]+\.hiphotos\.baidu\.com\//i, "https://imgsrc.baidu.com/").replace(/^https:\/\/tb\.himg\.baidu\.com\//i, "https://himg.bdimg.com/");
-    return /^https:\/\/[a-z0-9.-]+(?::\d+)?(?:[/?#]|$)/i.test(url) && !/[\s<>"']/.test(url) ? url : void 0;
+    if (/^https:\/\/[^/?#]*@/i.test(url)) return void 0;
+    return /^https:\/\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d+)?(?:[/?#]|$)/i.test(url) && !/[\s<>"']/.test(url) ? url : void 0;
   }
   function avatarUrl(portrait) {
     return httpsUrl(portrait) ?? (/^[\w.-]+(?:\?t=\d+)?$/.test(portrait) ? "https://himg.bdimg.com/sys/portrait/item/" + portrait : void 0);
@@ -935,15 +1224,17 @@
   async function requestData(path, context) {
     const response = await requestSite(path, context);
     const root = parseJsonObject(response.body);
-    if (!root) fail("InvalidResponse", "\u8D34\u5427\u8FD4\u56DE\u4E86\u65E0\u6CD5\u8BFB\u53D6\u7684\u9875\u9762");
+    if (!root) fail("InvalidResponse", "error.pageUnreadable", "Tieba returned an unreadable page");
     const code = root.no ?? root.errno;
     if (code !== void 0 && Number(code) !== 0) {
       const message = text(root.error || root.errmsg);
-      if (/not logined|未登录|没有登录|请登录/i.test(message)) fail("AuthenticationRequired", "\u8BF7\u767B\u5F55\u8D34\u5427\u540E\u91CD\u8BD5");
-      fail("Remote", message || "\u8D34\u5427\u63A5\u53E3\u6682\u4E0D\u53EF\u7528");
+      if (/not logined|未登录|没有登录|请登录/i.test(message)) {
+        fail("AuthenticationRequired", "error.loginRequired", "Please sign in to Tieba and try again");
+      }
+      failRemoteMessage("Remote", message, "error.apiUnavailable", "Tieba API is temporarily unavailable");
     }
     const data = asObject(root.data);
-    if (!data) fail("InvalidResponse", "\u8D34\u5427\u8FD4\u56DE\u7684\u6570\u636E\u4E0D\u5B8C\u6574");
+    if (!data) fail("InvalidResponse", "error.incompleteData", "Tieba returned incomplete data");
     return data;
   }
   async function readCookies(context) {
@@ -969,16 +1260,47 @@
         }
       });
     } catch (error) {
-      if (asObject(error)?.code === "host.unavailable") fail("Network", "\u6682\u65F6\u65E0\u6CD5\u8FDE\u63A5\u8D34\u5427");
+      if (asObject(error)?.code === "host.unavailable") {
+        fail("Network", "error.networkUnavailable", "Temporarily unable to connect to Tieba");
+      }
       throw error;
     }
   }
+  function retryAfterSecondsFromHeaders(headers) {
+    const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === "retry-after");
+    const value = entry?.[1];
+    const raw = (Array.isArray(value) ? value[0] : value)?.trim();
+    if (!raw) return void 0;
+    if (/^\d+(?:\.\d+)?$/.test(raw)) {
+      const seconds = Math.ceil(Number(raw));
+      return seconds > 0 ? Math.min(seconds, 3600) : void 0;
+    }
+    const targetMs = Date.parse(raw);
+    if (!Number.isFinite(targetMs)) return void 0;
+    const delta = Math.ceil((targetMs - Date.now()) / 1e3);
+    return delta > 0 ? Math.min(delta, 3600) : void 0;
+  }
   function requireStatus(response) {
-    if (response.status === 401) fail("AuthenticationRequired", "\u8BF7\u91CD\u65B0\u767B\u5F55\u8D34\u5427");
-    if (response.status === 403) fail("Remote", "\u767E\u5EA6\u5B89\u5168\u9A8C\u8BC1\u62E6\u622A\u4E86\u8BF7\u6C42\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
-    if (response.status === 404) fail("NotFound", "\u8D34\u5427\u9875\u9762\u4E0D\u5B58\u5728");
-    if (response.status === 429) fail("RateLimited", "\u8D34\u5427\u8BF7\u6C42\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
-    if (response.status < 200 || response.status >= 300) fail("Remote", "\u8D34\u5427\u6682\u65F6\u65E0\u6CD5\u8FD4\u56DE\u6570\u636E");
+    if (response.status === 401) {
+      fail("AuthenticationRequired", "error.reloginRequired", "Please sign in to Tieba again");
+    }
+    if (response.status === 403) {
+      fail("Remote", "error.securityVerification", "Request blocked by Baidu security verification. Please try again later.");
+    }
+    if (response.status === 404) {
+      fail("NotFound", "error.pageNotFound", "Tieba page not found");
+    }
+    if (response.status === 429) {
+      const retryAfterSeconds = retryAfterSecondsFromHeaders(response.headers);
+      throw flare.error({
+        code: "RateLimited",
+        message: { key: "error.rateLimited", fallback: "Too many requests to Tieba. Please try again later." },
+        retryAfterSeconds
+      });
+    }
+    if (response.status < 200 || response.status >= 300) {
+      fail("Remote", "error.serverUnavailable", "Tieba is temporarily unable to return data");
+    }
   }
   function parseJsonObject(body) {
     try {
@@ -1009,6 +1331,9 @@
   function isTrue(value) {
     return value === true || value === 1 || value === "1" || value === "true";
   }
+  function isChineseLocale(context) {
+    return context?.locale ? context.locale.toLowerCase().startsWith("zh") : true;
+  }
   function postTime(value) {
     return isoFromEpoch(value) ?? (/* @__PURE__ */ new Date()).toISOString();
   }
@@ -1021,27 +1346,36 @@
     const date = new Date(parsed * 1e3);
     return parsed > 0 && Number.isFinite(date.getTime()) ? date.toISOString() : void 0;
   }
-  function parseTiebaTime(value) {
+  function parseTiebaTime(value, nowMs = Date.now()) {
     const source = value.trim();
     if (!source) return void 0;
-    const now = new Date(Date.now() + 8 * 60 * 60 * 1e3);
-    const year = now.getUTCFullYear();
-    const month = now.getUTCMonth() + 1;
-    const day = now.getUTCDate();
-    let match = /^今天\s*(\d{1,2}):(\d{2})$/.exec(source);
+    if (source === "\u521A\u521A") return new Date(nowMs).toISOString();
+    let match = /^(\d+)\s*秒前$/.exec(source);
+    if (match) return new Date(nowMs - Number(match[1]) * 1e3).toISOString();
+    match = /^(\d+)\s*分钟前$/.exec(source);
+    if (match) return new Date(nowMs - Number(match[1]) * 60 * 1e3).toISOString();
+    match = /^(\d+)\s*小时前$/.exec(source);
+    if (match) return new Date(nowMs - Number(match[1]) * 3600 * 1e3).toISOString();
+    match = /^(\d+)\s*天前$/.exec(source);
+    if (match) return new Date(nowMs - Number(match[1]) * 86400 * 1e3).toISOString();
+    const shanghaiNow = new Date(nowMs + 8 * 60 * 60 * 1e3);
+    const year = shanghaiNow.getUTCFullYear();
+    const month = shanghaiNow.getUTCMonth() + 1;
+    const day = shanghaiNow.getUTCDate();
+    match = /^今天\s*(\d{1,2}):(\d{2})$/.exec(source);
     if (match) {
       return isoShanghai(year, month, day, Number(match[1]), Number(match[2]));
     }
-    match = /^昨天\s*(\d{1,2}):(\d{2})$/.exec(source);
+    match = /^(昨天|前天)\s*(\d{1,2}):(\d{2})$/.exec(source);
     if (match) {
       const previous = new Date(Date.UTC(year, month - 1, day));
-      previous.setUTCDate(previous.getUTCDate() - 1);
+      previous.setUTCDate(previous.getUTCDate() - (match[1] === "\u524D\u5929" ? 2 : 1));
       return isoShanghai(
         previous.getUTCFullYear(),
         previous.getUTCMonth() + 1,
         previous.getUTCDate(),
-        Number(match[1]),
-        Number(match[2])
+        Number(match[2]),
+        Number(match[3])
       );
     }
     match = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(source);
@@ -1056,24 +1390,73 @@
     }
     match = /^(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/.exec(source);
     if (match) {
-      return isoShanghai(
-        year,
-        Number(match[1]),
-        Number(match[2]),
-        Number(match[3] ?? 0),
-        Number(match[4] ?? 0)
-      );
+      const m = Number(match[1]);
+      const d = Number(match[2]);
+      const h = Number(match[3] ?? 0);
+      const min = Number(match[4] ?? 0);
+      let candidate = isoShanghai(year, m, d, h, min);
+      const parsedMs = candidate ? Date.parse(candidate) : NaN;
+      if (Number.isFinite(parsedMs) && parsedMs - nowMs > 86400 * 1e3) {
+        candidate = isoShanghai(year - 1, m, d, h, min);
+      }
+      return candidate;
     }
     return void 0;
   }
   function isoShanghai(year, month, day, hour, minute) {
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+      return void 0;
+    }
     return String(year) + "-" + pad2(month) + "-" + pad2(day) + "T" + pad2(hour) + ":" + pad2(minute) + ":00+08:00";
   }
   function pad2(value) {
     return String(value).padStart(2, "0");
   }
   function decodeEntities(value) {
-    return value.replace(/&quot;/g, '"').replace(/&#0*39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+    return value.replace(
+      /&(#x[0-9a-fA-F]+|#\d+|quot|apos|amp|lt|gt|nbsp|mdash|ndash|hellip|ldquo|rdquo|lsquo|rsquo|middot);/g,
+      (entity, token) => {
+        if (token[0] === "#") {
+          const code = token[1] === "x" || token[1] === "X" ? parseInt(token.slice(2), 16) : parseInt(token.slice(1), 10);
+          if (!Number.isFinite(code) || code <= 0 || code > 1114111 || code >= 55296 && code <= 57343) {
+            return entity;
+          }
+          return String.fromCodePoint(code);
+        }
+        switch (token) {
+          case "quot":
+            return '"';
+          case "apos":
+            return "'";
+          case "amp":
+            return "&";
+          case "lt":
+            return "<";
+          case "gt":
+            return ">";
+          case "nbsp":
+            return " ";
+          case "mdash":
+            return "\u2014";
+          case "ndash":
+            return "\u2013";
+          case "hellip":
+            return "\u2026";
+          case "ldquo":
+            return "\u201C";
+          case "rdquo":
+            return "\u201D";
+          case "lsquo":
+            return "\u2018";
+          case "rsquo":
+            return "\u2019";
+          case "middot":
+            return "\xB7";
+          default:
+            return entity;
+        }
+      }
+    );
   }
   function escapeHtml(value) {
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1081,7 +1464,14 @@
   function stripTags(value) {
     return decodeEntities(value.replace(/<[^>]*>/g, ""));
   }
-  function fail(code, message) {
-    throw flare.error({ code, message: { value: message } });
+  function fail(code, key2, fallback, args) {
+    throw flare.error({ code, message: args ? { key: key2, fallback, args } : { key: key2, fallback } });
+  }
+  function failRemoteMessage(code, remoteMessage, fallbackKey, fallbackMessage) {
+    const clean = remoteMessage.trim();
+    if (clean) {
+      fail(code, "error.remoteDetail", clean, { message: clean });
+    }
+    fail(code, fallbackKey, fallbackMessage);
   }
 })();
