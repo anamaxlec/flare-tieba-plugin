@@ -950,22 +950,40 @@
     if (!media.length && picture) media.push({ id: tid + "-m0", type: "image", url: picture });
     return media.slice(0, 9);
   }
+  function portraitIdOf(portrait) {
+    const raw = decodeEntities(portrait).trim().split("?")[0];
+    if (!raw) return void 0;
+    if (/^[\w.-]+$/.test(raw)) return raw;
+    const embedded = /[?&]src=([^&]+)/i.exec(portrait)?.[1];
+    if (embedded) {
+      try {
+        const inner = decodeURIComponent(embedded).split("?")[0];
+        const match2 = /\/sys\/portrait\/item\/([\w.-]+?)(?:\.(?:jpg|jpeg|png|webp|gif))?$/i.exec(inner);
+        if (match2?.[1]) return match2[1];
+      } catch {
+      }
+    }
+    const match = /\/sys\/portrait\/item\/([\w.-]+?)(?:\.(?:jpg|jpeg|png|webp|gif))?$/i.exec(raw);
+    return match?.[1];
+  }
   function mapUser(value, accountId) {
     const user = asObject(value);
     if (!user) return void 0;
+    const portraitRaw = text(user.portrait_url || user.portrait).trim();
+    const portraitId = portraitIdOf(portraitRaw);
     const name = text(user.user_name ?? user.name ?? user.un).trim();
     const display = decodeEntities(text(user.show_nickname || user.name_show || user.name_nickname || user.user_nickname)).trim();
     const uid = numericId(user.uid ?? user.id ?? user.user_id);
-    const id = accountId ?? (name || uid);
+    const id = accountId ?? (name || uid || portraitId || display);
     if (!id) return void 0;
     return {
       key: key(id),
-      handle: name || uid || id,
+      handle: name || uid || display || id,
       displayName: display || name || uid || id,
-      avatarUrl: avatarUrl(text(user.portrait_url || user.portrait)),
+      avatarUrl: avatarUrl(portraitRaw || (portraitId ?? "")),
       description: text(user.intro) ? { format: "plain", value: decodeEntities(text(user.intro)).trim() } : void 0,
       followersCount: numberOrUndefined(user.fans_num),
-      url: name ? TIEBA_ORIGIN + "/home/main?un=" + encodeURIComponent(name) : void 0,
+      url: name ? TIEBA_ORIGIN + "/home/main?un=" + encodeURIComponent(name) : portraitId ? TIEBA_ORIGIN + "/home/main?id=" + encodeURIComponent(portraitId) : void 0,
       entityToken: accountId && name && accountId !== name ? name : void 0
     };
   }
@@ -1119,6 +1137,7 @@
             hasLzIcon: { selector: ".j_floor_lz, .floor_lz_icon", extract: "exists" },
             isBawu: { selector: ".bawu_manager", extract: "exists" },
             userName: { selector: "a.user_name", extract: "text" },
+            userImg: { selector: "img.user_img", extract: "attr", name: "src" },
             panelCount: { selector: "div.j_floor_panel", extract: "attr", name: "data-list-count" },
             panelHtml: { selector: "div.j_floor_panel", extract: "html" }
           }
@@ -1133,12 +1152,18 @@
             if (!pid) continue;
             const content = text(row.contentHtml);
             const media = floorMedia(content, pid);
-            const userNameText = nested ? text(row.userName).trim().replace(/[:：]$/, "") : "";
+            const userNameText = text(row.userName).trim().replace(/[:：]$/, "");
+            const portraitFallback = text(info?.portrait).trim() || portraitIdOf(text(row.userImg)) || text(row.userImg).trim();
             const author = mapUser({
-              name: info?.un || (nested ? userNameText : void 0),
-              name_show: info?.name_show ?? (userNameText || void 0),
-              portrait: info?.portrait
-            });
+              uid: info?.uid ?? info?.user_id,
+              name: text(info?.un).trim() || (nested ? userNameText : void 0),
+              name_show: text(info?.name_show).trim() || userNameText || void 0,
+              portrait: portraitFallback || void 0
+            }) ?? {
+              key: key("tieba-user:" + pid),
+              handle: "tieba",
+              displayName: isTrue(info?.is_annoy) ? "\u533F\u540D\u7528\u6237" : "\u8D34\u5427\u7528\u6237"
+            };
             const floorNum = positiveInt(info?.floor_num ?? text(row.fnAttr)) ?? 0;
             const levelDigits = /^\d+$/.exec(text(row.level).trim())?.[0];
             const isLz = !nested && floorNum === 1 || row.hasLzIcon === true;
@@ -1181,12 +1206,20 @@
       const content = classContent(body, nested ? "span" : "div", nested ? "floor_content" : "content");
       const headerHtml = nested ? body.split(/<span\b[^>]*class=["'][^"']*\bfloor_content\b/i)[0] : body.split(/<div\b[^>]*class=["'][^"']*\bcontent\b/i)[0];
       const media = floorMedia(content, pid);
-      const userNameText = nested ? stripTags(classContent(body, "a", "user_name")).trim().replace(/[:：]$/, "") : "";
+      const userNameText = stripTags(classContent(headerHtml, "a", "user_name")).trim().replace(/[:：]$/, "");
+      const userImgTag = classTag(headerHtml, "img", "user_img")?.[0] ?? "";
+      const userImgSrc = attribute(userImgTag, "src");
+      const portraitFallback = text(info?.portrait).trim() || portraitIdOf(userImgSrc) || userImgSrc;
       const author = mapUser({
-        name: info?.un || (nested ? userNameText : void 0),
-        name_show: info?.name_show ?? (userNameText || void 0),
-        portrait: info?.portrait
-      });
+        uid: info?.uid ?? info?.user_id,
+        name: text(info?.un).trim() || (nested ? userNameText : void 0),
+        name_show: text(info?.name_show).trim() || userNameText || void 0,
+        portrait: portraitFallback || void 0
+      }) ?? {
+        key: key("tieba-user:" + pid),
+        handle: "tieba",
+        displayName: isTrue(info?.is_annoy) ? "\u533F\u540D\u7528\u6237" : "\u8D34\u5427\u7528\u6237"
+      };
       const floorNum = positiveInt(info?.floor_num ?? attribute(start[0], "fn")) ?? 0;
       const levelMatch = /<span\b[^>]*class=["'][^"']*\blevel\b[^"']*["'][^>]*>\s*(\d+)\s*<\/span>/i.exec(headerHtml);
       const isLz = !nested && floorNum === 1 || /\b(?:j_floor_lz|floor_lz_icon)\b/i.test(headerHtml);

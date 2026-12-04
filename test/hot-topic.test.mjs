@@ -821,3 +821,51 @@ test("v2 read-only manifest, timelinePage forum browsing, sessionChallenge, UA/S
   assert.match(detail.post.content.value, /^<b>原生解析标题<\/b>/);
   assert.equal(albumRequests, 0);
 });
+
+test("floors with empty un (phone-registered or anonymous Tieba users) preserve avatar, name, and floor header", async () => {
+  const origin = "https://tieba.baidu.com";
+  const context = { scope: "guest", origin, locale: "zh-CN", credentialAvailable: false };
+  const html = `
+    <script>var ctx = {page: {"req_num":30,"page_size":30,"current_page":1,"total_page":1}, forum_name: "显卡", threadInfo: {"reply_num":3,"author":{"level_id":10}}};</script>
+    <li tid="2001" fn="1" data-info='{"un":"lz_user","pid":2001,"floor_num":1,"name_show":"楼主A","portrait":"tb.1.aaa.111"}' class="j_post_list_item">
+      <div class="post_title_embed">显卡行情</div>
+      <div class="content">主楼正文</div>
+      <span class="list_item_time">1小时前</span>
+    </li>
+    <li tid="2002" fn="12" data-info='{"un":"","is_annoy":0,"pid":2002,"floor_num":12,"name_show":"贴吧用户_773R77M","portrait":"tb.1.eed7159.cduhXxzXm49QFGrLqzontA?t=1700846500"}' class="j_post_list_item">
+      <div class="list_item_top_avatar"><img src="http://gss3.bdstatic.com/timg?src=http%3A%2F%2Ftb.himg.baidu.com%2Fsys%2Fportrait%2Fitem%2Ftb.1.eed7159.cduhXxzXm49QFGrLqzontA.jpg" class="user_img"></div>
+      <span class="user_name"><a class="user_name">贴吧用户_773R77M</a></span>
+      <span class="level">12</span>
+      <div class="content">虚拟币已经暴跌了</div>
+      <span class="list_item_time">1小时前</span>
+    </li>
+    <li tid="2003" fn="13" data-info='{"un":"","is_annoy":1,"pid":2003,"floor_num":13,"name_show":"","portrait":""}' class="j_post_list_item">
+      <div class="content">匿名发言</div>
+      <span class="list_item_time">1小时前</span>
+    </li>
+  `;
+  const plugin = loadTiebaPlugin(async (request) => {
+    if (request.url.includes("/mo/q/pb?kz=77777&pn=0")) {
+      return { status: 200, headers: {}, body: html };
+    }
+    throw new Error("Unexpected URL: " + request.url);
+  });
+
+  const page = await plugin.capabilities.post.contextPage(
+    { key: { id: "77777", host: "tieba.baidu.com" }, tabId: "all", filterId: "asc", page: { direction: "refresh", limit: 20, parameters: {} } },
+    context,
+  );
+  assert.equal(page.items.length, 2);
+  const phoneUserFloor = page.items[0].post;
+  assert.equal(phoneUserFloor.author.displayName, "贴吧用户_773R77M");
+  assert.equal(phoneUserFloor.author.key.id, "tb.1.eed7159.cduhXxzXm49QFGrLqzontA");
+  assert.equal(
+    phoneUserFloor.author.avatarUrl,
+    "https://himg.bdimg.com/sys/portrait/item/tb.1.eed7159.cduhXxzXm49QFGrLqzontA?t=1700846500",
+  );
+  assert.equal(phoneUserFloor.authorSubtitle, "12楼 · Lv.12");
+
+  const anonFloor = page.items[1].post;
+  assert.equal(anonFloor.author.displayName, "匿名用户");
+  assert.equal(anonFloor.authorSubtitle, "13楼");
+});
