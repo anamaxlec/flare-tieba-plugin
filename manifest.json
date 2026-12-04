@@ -143,6 +143,11 @@
           }
         }
       },
+      "flare.datasource.compose/v2": {
+        "operations": {
+          "publish": {}
+        }
+      },
       "flare.datasource.search/v1": {
         "operations": {
           "posts": {
@@ -183,6 +188,11 @@
           "byHandle": {}
         }
       }
+    },
+    "composeDefaults": {
+      "supportedTypes": [
+        "reply"
+      ]
     },
     "timelines": [
       {

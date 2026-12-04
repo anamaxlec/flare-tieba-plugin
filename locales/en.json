@@ -44,5 +44,6 @@
   "error.pageNotFound": "Tieba page not found",
   "error.rateLimited": "Too many requests to Tieba. Please try again later.",
   "error.serverUnavailable": "Tieba is temporarily unable to return data",
-  "error.remoteDetail": "{message}"
+  "error.remoteDetail": "{message}",
+  "error.readOnly": "Tieba plugin is read-only and does not support replying or posting"
 }

@@ -29,7 +29,11 @@ const SESSION_COOKIE_NAMES = new Set([
   "ab_sr",
 ]);
 
-// C1: Strictly read-only capabilities; no like/follow/reply/post mutations.
+// C1: Strictly read-only plugin; compose/v2 is declared only as a disabled stub so Flare renders read-only Reply counts next to Favourite counts.
+const READ_ONLY_COMPOSE_CONFIG: ComposeConfigV2 = {
+  supportedTypes: ["reply"],
+};
+
 const CAPABILITIES = {
   "flare.datasource.account-capabilities/v1": ["negotiate"],
   "flare.datasource.session-challenge/v1": ["complete"],
@@ -37,6 +41,7 @@ const CAPABILITIES = {
   "flare.datasource.timeline/v1": ["page"],
   "flare.datasource.tab-catalog/v1": ["page"],
   "flare.datasource.post/v1": ["detail", "context", "contextTabs", "contextPage"],
+  "flare.datasource.compose/v2": ["publish"],
   "flare.datasource.search/v1": ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
   "flare.datasource.profile/v1": ["byId", "byHandle"],
 };
@@ -147,6 +152,7 @@ defineFlareSocialPlugin({
             },
             profile: verified.profile,
             capabilities: CAPABILITIES,
+            composeConfig: READ_ONLY_COMPOSE_CONFIG,
           },
         };
       },
@@ -156,7 +162,16 @@ defineFlareSocialPlugin({
     accountCapabilities: {
       async negotiate(_request, context) {
         if (context.scope === "account") await readSession(context);
-        return { capabilities: CAPABILITIES };
+        return {
+          capabilities: CAPABILITIES,
+          composeConfig: READ_ONLY_COMPOSE_CONFIG,
+        };
+      },
+    },
+    compose: {
+      async publish() {
+        // C1: Never issue write mutations to Tieba.
+        fail("Unsupported", "error.readOnly", "Tieba plugin is read-only and does not support replying or posting");
       },
     },
     sessionChallenge: {
@@ -816,6 +831,17 @@ async function findProfile(
   return matched.profile;
 }
 
+function readOnlyPostActions(
+  favouritesCount: number | undefined,
+  repliesCount: number | undefined,
+): ActionDescriptorV1[] | undefined {
+  // C1: Keep reply and like counts visible as disabled read-only indicators; never expose write actions.
+  const actions: ActionDescriptorV1[] = [];
+  if (repliesCount !== undefined) actions.push({ action: "Reply", enabled: false, count: repliesCount });
+  if (favouritesCount !== undefined) actions.push({ action: "Favourite", enabled: false, count: favouritesCount });
+  return actions.length ? actions : undefined;
+}
+
 function agreeCountOf(obj: JsonObject | undefined): number | undefined {
   if (!obj) return undefined;
   const agree = asObject(obj.agree);
@@ -863,15 +889,9 @@ function mapThreads(
     ].filter(Boolean);
     const badge = flags.join(" · ");
     const badgeIcon: HostIconV1 = isTrue(thread.is_top) || isTrue(thread.is_good) ? "Featured" : "Info";
-    const authorSubtitle = repliesCount === undefined
-      ? ""
-      : chinese
-        ? repliesCount + " 条回复"
-        : repliesCount + (repliesCount === 1 ? " reply" : " replies");
     const post = {
       key: key(tid),
       author: mapUser(thread.author ?? thread.user ?? thread),
-      authorSubtitle,
       createdAt: postTime(thread.create_time ?? thread.time ?? thread.last_time_int),
       content: { format: "html", value: parts.filter(Boolean).join("<br>") || " " },
       detailType: "post",
@@ -879,7 +899,7 @@ function mapThreads(
       media,
       repliesCount,
       favouritesCount,
-      actions: favouritesCount !== undefined ? [{ action: "Favourite", enabled: false, count: favouritesCount }] : undefined,
+      actions: readOnlyPostActions(favouritesCount, repliesCount),
       sourceChannel: showChannel ? forumChannel(forumName, thread.forum_id ?? thread.fid ?? forumInfo?.id) : undefined,
       sourceLanguages: LANGUAGE,
     } as PostV1;
@@ -1034,19 +1054,11 @@ async function mapMainPost(
 ): Promise<PostV1> {
   const options = await readOptions();
   const post = mapFloor(floor, tid, id, undefined, forum, context);
-  const chinese = isChineseLocale(context);
-  if (repliesCount !== undefined) {
-    post.repliesCount = repliesCount;
-    const replyLabel = chinese
-      ? repliesCount + " 条回复"
-      : repliesCount + (repliesCount === 1 ? " reply" : " replies");
-    post.authorSubtitle = [post.authorSubtitle, replyLabel].filter(Boolean).join(" · ");
-  }
+  const finalReplies = repliesCount ?? floor.repliesCount;
+  if (finalReplies !== undefined) post.repliesCount = finalReplies;
   const likes = favouritesCount ?? floor.favouritesCount;
-  if (likes !== undefined) {
-    post.favouritesCount = likes;
-    post.actions = [{ action: "Favourite", enabled: false, count: likes }];
-  }
+  if (likes !== undefined) post.favouritesCount = likes;
+  post.actions = readOnlyPostActions(likes, finalReplies);
   if (options.loadOriginalImages && floor.media.some(({ type }) => type === "image" || type === "gif")) {
     const originals = await loadOriginalImages(tid, floor.pid, context).catch(() => []);
     if (originals.length) post.media = [...originals, ...floor.media.filter(({ type }) => type === "video")];
@@ -1338,15 +1350,11 @@ function mapFloor(
   const thread = !postRef(id)?.pid;
   const chinese = isChineseLocale(context);
   const title = thread && floor.title ? "<b>" + escapeHtml(floor.title) + "</b><br>" : "";
-  const floorReplyLabel = !thread && !parent && floor.repliesCount && floor.repliesCount > 0
-    ? (chinese ? floor.repliesCount + " 回复" : floor.repliesCount + (floor.repliesCount === 1 ? " reply" : " replies"))
-    : "";
   const authorSubtitle = [
     !parent && floor.index > 1 ? (chinese ? floor.index + "楼" : "#" + floor.index) : "",
     floor.isLz ? (chinese ? "楼主" : "OP") : "",
     floor.isBawu ? (chinese ? "吧务" : "Mod") : "",
     floor.level ? "Lv." + floor.level : "",
-    floorReplyLabel,
   ].filter(Boolean).join(" · ");
   const hasThread = !thread && !parent && !id.startsWith("replies:") && floor.repliesCount;
   const target: NavigationTargetV1 | undefined = hasThread
@@ -1366,9 +1374,7 @@ function mapFloor(
     replyTo: thread ? undefined : key(parent?.key ?? tid),
     repliesCount: floor.repliesCount,
     favouritesCount: floor.favouritesCount,
-    actions: floor.favouritesCount !== undefined
-      ? [{ action: "Favourite", enabled: false, count: floor.favouritesCount }]
-      : undefined,
+    actions: readOnlyPostActions(floor.favouritesCount, floor.repliesCount),
     sourceChannel: forumChannel(forum ?? ""),
     sourceLanguages: LANGUAGE,
   } as PostV1;

@@ -277,9 +277,12 @@ test("floors sanitize HTML links, decode entities, parse relative times, and pag
   assert.ok(!mainContent.includes("pic1.jpg"), "Should strip gallery image from HTML");
   assert.equal(mainPost.media.length, 1);
   assert.equal(mainPost.sourceChannel.name, "图拉丁 & DIY吧");
-  assert.equal(mainPost.authorSubtitle, "楼主 · 吧务 · Lv.12 · 42 条回复");
+  assert.equal(mainPost.authorSubtitle, "楼主 · 吧务 · Lv.12");
   assert.equal(mainPost.favouritesCount, 18);
-  assert.deepEqual(JSON.parse(JSON.stringify(mainPost.actions)), [{ action: "Favourite", enabled: false, count: 18 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(mainPost.actions)), [
+    { action: "Reply", enabled: false, count: 42 },
+    { action: "Favourite", enabled: false, count: 18 },
+  ]);
 
   const next = await plugin.capabilities.post.context(
     { key: { id: "12345", host: "tieba.baidu.com" }, page: { direction: "older", limit: 2, cursor: single.olderCursor, parameters: {} } },
@@ -288,7 +291,10 @@ test("floors sanitize HTML links, decode entities, parse relative times, and pag
   assert.equal(next.items.length, 2);
   assert.equal(next.olderCursor, "30");
   assert.match(next.items[0].post.createdAt, /T09:30:00\+08:00$/);
-  assert.equal(next.items[0].post.authorSubtitle, "2楼 · Lv.8 · 3 回复");
+  assert.equal(next.items[0].post.authorSubtitle, "2楼 · Lv.8");
+  assert.deepEqual(JSON.parse(JSON.stringify(next.items[0].post.actions)), [
+    { action: "Reply", enabled: false, count: 3 },
+  ]);
   assert.equal(next.items[1].post.authorSubtitle, "3楼 · 楼主 · Lv.12");
 });
 
@@ -431,9 +437,12 @@ test("forum timeline shows pinned/featured badges, likes, reply subtitles, and s
   assert.equal(forumPage.items[0].type, "post");
   assert.equal(forumPage.items[0].presentation.message.text, "置顶 · 精品");
   assert.equal(forumPage.items[0].presentation.message.icon, "Featured");
-  assert.equal(forumPage.items[0].post.authorSubtitle, "45 条回复");
+  assert.equal(forumPage.items[0].post.authorSubtitle, undefined);
   assert.equal(forumPage.items[0].post.sourceChannel, undefined);
-  assert.deepEqual(JSON.parse(JSON.stringify(forumPage.items[0].post.actions)), [{ action: "Favourite", enabled: false, count: 99 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(forumPage.items[0].post.actions)), [
+    { action: "Reply", enabled: false, count: 45 },
+    { action: "Favourite", enabled: false, count: 99 },
+  ]);
 
   assert.equal(forumPage.items[1].presentation.message.text, "公告");
   assert.equal(forumPage.items[1].presentation.message.icon, "Info");
@@ -576,7 +585,10 @@ test("post contextTabs and contextPage support OP-only, descending order, inline
   assert.equal(floorItem.presentation.message, undefined);
   assert.equal(floorItem.presentation.quotes, undefined);
   assert.doesNotMatch(floorItem.post.content.value, /<blockquote>/);
-  assert.equal(floorItem.post.authorSubtitle, "2楼 · 3 回复");
+  assert.equal(floorItem.post.authorSubtitle, "2楼");
+  assert.deepEqual(JSON.parse(JSON.stringify(floorItem.post.actions)), [
+    { action: "Reply", enabled: false, count: 3 },
+  ]);
   const replyPreview = floorItem.presentation.replyPreview;
   const threadTarget = replyPreview.target;
   assert.equal(threadTarget.type, "post");
@@ -649,8 +661,9 @@ test("post contextTabs and contextPage support OP-only, descending order, inline
 
 test("v2 read-only manifest, timelinePage forum browsing, sessionChallenge, UA/Set-Cookie sync, and settings", async () => {
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  // C1: Strictly read-only manifest
+  // C1: Strictly read-only manifest (compose/v2 publish stub rejects all writes, used only for disabled Reply counters)
   assert.equal(manifest.platform.capabilities["flare.datasource.compose/v1"], undefined);
+  assert.deepEqual(manifest.platform.composeDefaults, { supportedTypes: ["reply"] });
   assert.equal(manifest.platform.capabilities["flare.datasource.relation/v1"], undefined);
   assert.equal(manifest.platform.capabilities["flare.datasource.post/v1"].operations.mutate, undefined);
   assert.equal(manifest.platform.allowCustomOrigin, false);

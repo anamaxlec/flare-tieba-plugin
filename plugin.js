@@ -178,6 +178,9 @@
     "BAIDU_WISE_UID",
     "ab_sr"
   ]);
+  var READ_ONLY_COMPOSE_CONFIG = {
+    supportedTypes: ["reply"]
+  };
   var CAPABILITIES = {
     "flare.datasource.account-capabilities/v1": ["negotiate"],
     "flare.datasource.session-challenge/v1": ["complete"],
@@ -185,6 +188,7 @@
     "flare.datasource.timeline/v1": ["page"],
     "flare.datasource.tab-catalog/v1": ["page"],
     "flare.datasource.post/v1": ["detail", "context", "contextTabs", "contextPage"],
+    "flare.datasource.compose/v2": ["publish"],
     "flare.datasource.search/v1": ["posts", "profiles", "discoverPosts", "discoverProfiles", "discoverHashtags"],
     "flare.datasource.profile/v1": ["byId", "byHandle"]
   };
@@ -238,7 +242,8 @@
                 ...userAgent ? { userAgent } : {}
               },
               profile: verified.profile,
-              capabilities: CAPABILITIES
+              capabilities: CAPABILITIES,
+              composeConfig: READ_ONLY_COMPOSE_CONFIG
             }
           };
         }
@@ -248,7 +253,15 @@
       accountCapabilities: {
         async negotiate(_request, context) {
           if (context.scope === "account") await readSession(context);
-          return { capabilities: CAPABILITIES };
+          return {
+            capabilities: CAPABILITIES,
+            composeConfig: READ_ONLY_COMPOSE_CONFIG
+          };
+        }
+      },
+      compose: {
+        async publish() {
+          fail("Unsupported", "error.readOnly", "Tieba plugin is read-only and does not support replying or posting");
         }
       },
       sessionChallenge: {
@@ -839,6 +852,12 @@
     if (!matched) fail("NotFound", "error.userNotFound", "Tieba user not found");
     return matched.profile;
   }
+  function readOnlyPostActions(favouritesCount, repliesCount) {
+    const actions = [];
+    if (repliesCount !== void 0) actions.push({ action: "Reply", enabled: false, count: repliesCount });
+    if (favouritesCount !== void 0) actions.push({ action: "Favourite", enabled: false, count: favouritesCount });
+    return actions.length ? actions : void 0;
+  }
   function agreeCountOf(obj) {
     if (!obj) return void 0;
     const agree = asObject(obj.agree);
@@ -878,11 +897,9 @@
       ].filter(Boolean);
       const badge = flags.join(" \xB7 ");
       const badgeIcon = isTrue(thread.is_top) || isTrue(thread.is_good) ? "Featured" : "Info";
-      const authorSubtitle = repliesCount === void 0 ? "" : chinese ? repliesCount + " \u6761\u56DE\u590D" : repliesCount + (repliesCount === 1 ? " reply" : " replies");
       const post = {
         key: key(tid),
         author: mapUser(thread.author ?? thread.user ?? thread),
-        authorSubtitle,
         createdAt: postTime(thread.create_time ?? thread.time ?? thread.last_time_int),
         content: { format: "html", value: parts.filter(Boolean).join("<br>") || " " },
         detailType: "post",
@@ -890,7 +907,7 @@
         media,
         repliesCount,
         favouritesCount,
-        actions: favouritesCount !== void 0 ? [{ action: "Favourite", enabled: false, count: favouritesCount }] : void 0,
+        actions: readOnlyPostActions(favouritesCount, repliesCount),
         sourceChannel: showChannel ? forumChannel(forumName, thread.forum_id ?? thread.fid ?? forumInfo?.id) : void 0,
         sourceLanguages: LANGUAGE
       };
@@ -1024,17 +1041,11 @@
   async function mapMainPost(floor, tid, id, forum, repliesCount, favouritesCount, context) {
     const options = await readOptions();
     const post = mapFloor(floor, tid, id, void 0, forum, context);
-    const chinese = isChineseLocale(context);
-    if (repliesCount !== void 0) {
-      post.repliesCount = repliesCount;
-      const replyLabel = chinese ? repliesCount + " \u6761\u56DE\u590D" : repliesCount + (repliesCount === 1 ? " reply" : " replies");
-      post.authorSubtitle = [post.authorSubtitle, replyLabel].filter(Boolean).join(" \xB7 ");
-    }
+    const finalReplies = repliesCount ?? floor.repliesCount;
+    if (finalReplies !== void 0) post.repliesCount = finalReplies;
     const likes = favouritesCount ?? floor.favouritesCount;
-    if (likes !== void 0) {
-      post.favouritesCount = likes;
-      post.actions = [{ action: "Favourite", enabled: false, count: likes }];
-    }
+    if (likes !== void 0) post.favouritesCount = likes;
+    post.actions = readOnlyPostActions(likes, finalReplies);
     if (options.loadOriginalImages && floor.media.some(({ type }) => type === "image" || type === "gif")) {
       const originals = await loadOriginalImages(tid, floor.pid, context).catch(() => []);
       if (originals.length) post.media = [...originals, ...floor.media.filter(({ type }) => type === "video")];
@@ -1291,13 +1302,11 @@
     const thread = !postRef(id)?.pid;
     const chinese = isChineseLocale(context);
     const title = thread && floor.title ? "<b>" + escapeHtml(floor.title) + "</b><br>" : "";
-    const floorReplyLabel = !thread && !parent && floor.repliesCount && floor.repliesCount > 0 ? chinese ? floor.repliesCount + " \u56DE\u590D" : floor.repliesCount + (floor.repliesCount === 1 ? " reply" : " replies") : "";
     const authorSubtitle = [
       !parent && floor.index > 1 ? chinese ? floor.index + "\u697C" : "#" + floor.index : "",
       floor.isLz ? chinese ? "\u697C\u4E3B" : "OP" : "",
       floor.isBawu ? chinese ? "\u5427\u52A1" : "Mod" : "",
-      floor.level ? "Lv." + floor.level : "",
-      floorReplyLabel
+      floor.level ? "Lv." + floor.level : ""
     ].filter(Boolean).join(" \xB7 ");
     const hasThread = !thread && !parent && !id.startsWith("replies:") && floor.repliesCount;
     const target = hasThread ? { type: "post", key: key("replies:" + id) } : void 0;
@@ -1315,7 +1324,7 @@
       replyTo: thread ? void 0 : key(parent?.key ?? tid),
       repliesCount: floor.repliesCount,
       favouritesCount: floor.favouritesCount,
-      actions: floor.favouritesCount !== void 0 ? [{ action: "Favourite", enabled: false, count: floor.favouritesCount }] : void 0,
+      actions: readOnlyPostActions(floor.favouritesCount, floor.repliesCount),
       sourceChannel: forumChannel(forum ?? ""),
       sourceLanguages: LANGUAGE
     };

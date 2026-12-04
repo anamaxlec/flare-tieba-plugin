@@ -44,5 +44,6 @@
   "error.pageNotFound": "贴吧页面不存在",
   "error.rateLimited": "贴吧请求过于频繁，请稍后重试",
   "error.serverUnavailable": "贴吧暂时无法返回数据",
-  "error.remoteDetail": "{message}"
+  "error.remoteDetail": "{message}",
+  "error.readOnly": "贴吧插件为只读模式，不支持回帖或发帖"
 }
