@@ -14,7 +14,7 @@
 | `settings` + `storage` | 原生离线设置页（更多 → 设置）：广告/推广过滤、关键词屏蔽、默认正序/倒序、相册原图开关、楼中楼预览开关 |
 | `timeline` | 贴吧热榜、推荐帖子、吧内帖子列表 |
 | `tab-catalog` | 我关注的吧、推荐吧 |
-| `post`（`contextTabs` / `contextPage`） | 原生阅读帖子、楼层与楼中楼，支持全部回复 / 只看楼主与正序 / 倒序切换；优先使用 Flare 原生 `flare.html` 解析 |
+| `post`（`contextTabs` / `contextPage`） | 原生阅读帖子、楼层与楼中楼，支持全部回复 / 只看楼主与正序 / 倒序切换；优先使用 Flare 原生 `flare.html` 解析；支持贴吧表情图片与短代码、昵称表情（`nicknameEmoji`）及代码块、有序列表、引用、表格、上下标与分割线排版 |
 | `search` | 搜帖子、搜吧友与搜吧（点击吧卡片站内直开），以及发现页热词 |
 | `profile` | 查看吧友资料（头像、昵称、简介与粉丝数） |
 | Deep Links | 识别 `tieba.baidu.com/p/<tid>` 并在 Flare 内打开帖子 |

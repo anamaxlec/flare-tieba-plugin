@@ -918,3 +918,105 @@ test("floors with empty un (phone-registered or anonymous Tieba users) preserve 
   assert.equal(anonFloor.author.displayName, "匿名用户");
   assert.equal(anonFloor.authorSubtitle, "13楼");
 });
+
+test("floors, subfloors, nicknames, and thread summaries render Tieba emojis and clean rich typography", async () => {
+  const origin = "https://tieba.baidu.com";
+  const context = { scope: "guest", origin, locale: "zh-CN", credentialAvailable: false };
+  const frsHtml = `
+    <script>
+      var pageData = {
+        thread_list: ${JSON.stringify([{
+          tid: 88888,
+          title: "真不错#(滑稽)",
+          abstract: [
+            { type: "0", text: "看这个(#阴险)" },
+            { type: "2", text: "image_emoticon25", c: "滑稽" },
+            { type: "2", text: "image_emoticon66" },
+          ],
+          reply_num: 5,
+          create_time: 1700000000,
+          author: { id: 1, name: "u1", name_show: "吧友1" },
+        }])},
+        page: {"req_num":30,"page_size":30,"current_page":1,"total_page":1}
+      };
+    </script>
+  `;
+  const pbHtml = `
+    <script>var ctx = {page: {"req_num":30,"page_size":30,"current_page":1,"total_page":1}, forum_name: "数码", threadInfo: {"reply_num":5,"author":{"level_id":9}}};</script>
+    <li tid="3001" fn="1" data-info='{"un":"lz","pid":3001,"floor_num":1,"name_show":"鹿目圆"}' class="j_post_list_item">
+      <a class="user_name"><img src="//tb1.bdstatic.com/tb/cms/nickemoji/4-1.png" class="nicknameEmoji"/>鹿目圆</a>
+      <div class="post_title_embed">测试主楼#(噗)</div>
+      <div class="content">
+        <br/><br/>
+        正文含无alt表情<img src="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon25.png"/>
+        和短代码#(滑稽)(#阴险)#(不存在)#(toString)
+        和贴吧小图<img class="BDE_Smiley" data-src="//tb2.bdstatic.com/tb/editor/images/client/image_emoticon66.png"/>
+        <br/><br/><br/><br/>
+        <span class="wrap pbimgwapper"><div class="j_media_thumb_holder img_placeholder" data-url="http://imgsrc.baidu.com/forum/pic/item/photo.jpg"></div></span>
+        <div class="quote">引用内容</div>
+        <p>化学公式 H<sub>2</sub>O、m<sup>2</sup>、10<sup>-3</sup>、x<sup>n</sup></p>
+        <hr/>
+        <ol start="2"><li><p>第二步</p></li><li>第三步</li></ol>
+        <pre><code>const s = "#(滑稽)";\n  return s;</code></pre>
+        <table><tr><th>列A</th><th>列B</th></tr><tr><td>1</td><td>2</td></tr></table>
+        <br/><br/>
+      </div>
+      <span class="list_item_time">刚刚</span>
+    </li>
+    <li tid="3002" fn="2" data-info='{"un":"u2","pid":3002,"floor_num":2,"name_show":"二楼"}' class="j_post_list_item">
+      <div class="content">回复 <a href="/home/main?un= du七弟"> du七弟<img src="//tb1.bdstatic.com/tb/cms/nickemoji/1-25.png" class="nicknameEmoji"/></a> :<img src="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon3.png"/></div>
+      <span class="list_item_time">刚刚</span>
+    </li>
+  `;
+
+  const plugin = loadTiebaPlugin(async (request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/mo/q/frs") return { status: 200, headers: {}, body: frsHtml };
+    if (pathname === "/mo/q/pb") return { status: 200, headers: {}, body: pbHtml };
+    if (pathname === "/photo/bw/picture/guide") return { status: 200, headers: {}, body: JSON.stringify({ no: 0, data: { pic_list: {} } }) };
+    throw new Error("Unexpected URL: " + request.url);
+  });
+
+  const forumPage = await plugin.capabilities.timeline.page(
+    { timelineId: "forum:数码", parameters: { kw: "数码" }, page: { direction: "refresh", limit: 20, parameters: {} } },
+    context,
+  );
+  const cardHtml = forumPage.items[0].post.content.value;
+  assert.ok(cardHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon25.png" alt="#(滑稽)" />'));
+  assert.ok(cardHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon16.png" alt="#(阴险)" />'));
+  assert.ok(cardHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon66.png" alt="" />'));
+  assert.ok(!cardHtml.includes("image_emoticon25<"), "does not leak raw emoticon ID text");
+
+  const detail = await plugin.capabilities.post.detail({ key: { id: "88888", host: "tieba.baidu.com" } }, context);
+  const main = detail.post;
+  assert.equal(main.author.displayName, "鹿目圆");
+  assert.equal(
+    main.author.displayNameRichText?.value,
+    '<emoji target="https://tb1.bdstatic.com/tb/cms/nickemoji/4-1.png" alt="" />鹿目圆',
+  );
+  const html = main.content.value;
+  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon89.png" alt="#(噗)" />'));
+  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon25.png" alt="#(滑稽)" />'));
+  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon16.png" alt="#(阴险)" />'));
+  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon66.png" alt="" />'));
+  assert.ok(html.includes("#(不存在)#(toString)"));
+  assert.ok(!html.includes("pbimgwapper") && !html.includes("img_placeholder"));
+  assert.ok(!html.includes("<br/><br/><br/>") && !html.endsWith("<br/>"));
+  assert.ok(html.includes("<blockquote>引用内容</blockquote>"));
+  assert.ok(html.includes("H₂O、m²、10⁻³、x<small>n</small>"));
+  assert.ok(html.includes("<center><small>———</small></center>"));
+  assert.ok(html.includes("<p>2. 第二步</p><p>3. 第三步</p>"));
+  assert.ok(html.includes("<blockquote><code>const s = &quot;#(滑稽)&quot;;<br/>&nbsp;&nbsp;return s;</code></blockquote>"));
+  assert.ok(html.includes("<blockquote><p><b>列A | 列B</b></p><p>1 | 2</p></blockquote>"));
+  assert.equal(main.media.length, 1);
+  assert.equal(main.media[0].url, "https://imgsrc.baidu.com/forum/pic/item/photo.jpg");
+
+  const replies = await plugin.capabilities.post.contextPage(
+    { key: { id: "88888", host: "tieba.baidu.com" }, tabId: "all", filterId: "asc", page: { direction: "refresh", limit: 20, parameters: {} } },
+    context,
+  );
+  const replyHtml = replies.items[0].post.content.value;
+  assert.ok(replyHtml.includes('href="https://tieba.baidu.com/home/main?un=%20du七弟"'));
+  assert.ok(replyHtml.includes('<emoji target="https://tb1.bdstatic.com/tb/cms/nickemoji/1-25.png" alt="" />'));
+  assert.ok(replyHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon3.png" alt="#(吐舌)" />'));
+});

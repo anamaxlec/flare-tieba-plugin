@@ -149,6 +149,131 @@
     return value << bits | value >>> 32 - bits;
   }
 
+  // src/tieba-emojis.ts
+  var TIEBA_EMOTICON_CDN = "https://tb2.bdstatic.com/tb/editor/images/client/";
+  var TIEBA_EMOTICON_NAME_TO_ID = {
+    "\u5475\u5475": "image_emoticon1",
+    "\u54C8\u54C8": "image_emoticon2",
+    "\u5410\u820C": "image_emoticon3",
+    "\u554A": "image_emoticon4",
+    "\u9177": "image_emoticon5",
+    "\u6012": "image_emoticon6",
+    "\u5F00\u5FC3": "image_emoticon7",
+    "\u6C57": "image_emoticon8",
+    "\u6CEA": "image_emoticon9",
+    "\u9ED1\u7EBF": "image_emoticon10",
+    "\u9119\u89C6": "image_emoticon11",
+    "\u4E0D\u9AD8\u5174": "image_emoticon12",
+    "\u771F\u68D2": "image_emoticon13",
+    "\u94B1": "image_emoticon14",
+    "\u7591\u95EE": "image_emoticon15",
+    "\u9634\u9669": "image_emoticon16",
+    "\u5410": "image_emoticon17",
+    "\u54A6": "image_emoticon18",
+    "\u59D4\u5C48": "image_emoticon19",
+    "\u82B1\u5FC3": "image_emoticon20",
+    "\u547C~": "image_emoticon21",
+    "\u7B11\u773C": "image_emoticon22",
+    "\u51B7": "image_emoticon23",
+    "\u592A\u5F00\u5FC3": "image_emoticon24",
+    "\u6ED1\u7A3D": "image_emoticon25",
+    "\u52C9\u5F3A": "image_emoticon26",
+    "\u72C2\u6C57": "image_emoticon27",
+    "\u4E56": "image_emoticon28",
+    "\u7761\u89C9": "image_emoticon29",
+    "\u60CA\u54ED": "image_emoticon30",
+    "\u751F\u6C14": "image_emoticon31",
+    "\u60CA\u8BB6": "image_emoticon32",
+    "\u55B7": "image_emoticon33",
+    "\u7231\u5FC3": "image_emoticon34",
+    "\u5FC3\u788E": "image_emoticon35",
+    "\u73AB\u7470": "image_emoticon36",
+    "\u793C\u7269": "image_emoticon37",
+    "\u5F69\u8679": "image_emoticon38",
+    "\u661F\u661F\u6708\u4EAE": "image_emoticon39",
+    "\u592A\u9633": "image_emoticon40",
+    "\u94B1\u5E01": "image_emoticon41",
+    "\u706F\u6CE1": "image_emoticon42",
+    "\u8336\u676F": "image_emoticon43",
+    "\u86CB\u7CD5": "image_emoticon44",
+    "\u97F3\u4E50": "image_emoticon45",
+    "haha": "image_emoticon46",
+    "\u80DC\u5229": "image_emoticon47",
+    "\u5927\u62C7\u6307": "image_emoticon48",
+    "\u5F31": "image_emoticon49",
+    "OK": "image_emoticon50",
+    "\u6C99\u53D1": "image_emoticon77",
+    "\u624B\u7EB8": "image_emoticon78",
+    "\u9999\u8549": "image_emoticon79",
+    "\u4FBF\u4FBF": "image_emoticon80",
+    "\u836F\u4E38": "image_emoticon81",
+    "\u7EA2\u9886\u5DFE": "image_emoticon82",
+    "\u8721\u70DB": "image_emoticon83",
+    "\u4E09\u9053\u6760": "image_emoticon84",
+    "\u5657": "image_emoticon89"
+  };
+  var NAME_TO_ID_MAP = new Map(Object.entries(TIEBA_EMOTICON_NAME_TO_ID));
+  var ID_TO_NAME_MAP = new Map(
+    Object.entries(TIEBA_EMOTICON_NAME_TO_ID).map(([name, id]) => [id, name])
+  );
+  ID_TO_NAME_MAP.set("image_emoticon61", "\u751F\u6C14");
+  var SHORTCODE_PATTERN = /#\(([^()\s<>]{1,12})\)|\(#([^()\s<>]{1,12})\)/g;
+  function tiebaEmojiUrlById(rawId) {
+    const clean = rawId.trim().replace(/\.png$/i, "");
+    if (clean === "image_emoticon") return TIEBA_EMOTICON_CDN + "image_emoticon1.png";
+    if (!/^image_emoticon\d{1,3}$/.test(clean)) return void 0;
+    return TIEBA_EMOTICON_CDN + clean + ".png";
+  }
+  function tiebaEmojiUrlByName(name) {
+    const id = NAME_TO_ID_MAP.get(name.trim());
+    return id ? TIEBA_EMOTICON_CDN + id + ".png" : void 0;
+  }
+  function tiebaEmojiNameById(rawId) {
+    const clean = rawId.trim().replace(/\.png$/i, "");
+    const normalized = clean === "image_emoticon" ? "image_emoticon1" : clean;
+    return ID_TO_NAME_MAP.get(normalized);
+  }
+  function tiebaEmojiNameByUrl(url) {
+    const match = /\/(image_emoticon\d*)\.png(?:[?#]|$)/i.exec(url);
+    return match ? tiebaEmojiNameById(match[1]) : void 0;
+  }
+  function replaceTiebaEmojiShortcodes(html) {
+    if (!html.includes("#(") && !html.includes("(#")) return html;
+    let output = "";
+    let index = 0;
+    let codeDepth = 0;
+    const tagPattern = /<[^>]*>/g;
+    for (const match of html.matchAll(tagPattern)) {
+      const start = match.index ?? 0;
+      if (start > index) {
+        const chunk = html.slice(index, start);
+        output += codeDepth === 0 ? replaceShortcodesInText(chunk) : chunk;
+      }
+      const tag = match[0];
+      if (/^<(?:code|pre)\b/i.test(tag) && !/\/>$/.test(tag)) {
+        codeDepth += 1;
+      } else if (/^<\/(?:code|pre)\b/i.test(tag)) {
+        codeDepth = Math.max(0, codeDepth - 1);
+      }
+      output += tag;
+      index = start + tag.length;
+    }
+    if (index < html.length) {
+      const tail = html.slice(index);
+      output += codeDepth === 0 ? replaceShortcodesInText(tail) : tail;
+    }
+    return output;
+  }
+  function replaceShortcodesInText(text2) {
+    if (!text2.includes("#(") && !text2.includes("(#")) return text2;
+    return text2.replace(SHORTCODE_PATTERN, (token, first, second) => {
+      const name = first ?? second ?? "";
+      const url = tiebaEmojiUrlByName(name);
+      if (!url) return token;
+      return `<emoji target="${url}" alt="#(${name})" />`;
+    });
+  }
+
   // src/plugin.ts
   var TIEBA_HOST = "tieba.baidu.com";
   var TIEBA_ORIGIN = "https://" + TIEBA_HOST;
@@ -707,7 +832,7 @@
     return {
       key: key(postId),
       createdAt: isoFromEpoch(topic.create_time ?? topic.update_time) ?? hotTopicTimes.get(id) ?? fallbackCreatedAt ?? postTime(),
-      content: { format: "html", value: "<b>" + escapeHtml(title) + "</b>" + (summary ? "<br>" + escapeHtml(summary).replace(/\n/g, "<br>") : "") },
+      content: { format: "html", value: "<b>" + replaceTiebaEmojiShortcodes(escapeHtml(title)) + "</b>" + (summary ? "<br>" + replaceTiebaEmojiShortcodes(escapeHtml(summary).replace(/\n/g, "<br>")) : "") },
       url: hotTopicUrl(id, title),
       media: cover ? [{ type: "image", id: postId + "-cover", url: cover }] : void 0,
       sourceLanguages: LANGUAGE
@@ -883,14 +1008,15 @@
       if (options.hideAds && isAdThread(thread)) continue;
       const title = decodeEntities(text(thread.title ?? thread.thread_title)).trim();
       const excerpt = thread.abstract ?? thread.thread_abstract ?? thread.content;
-      const summary = decodeEntities(
-        text(excerpt) || asArray(excerpt).map((part) => text(asObject(part)?.text)).join("")
-      ).trim();
-      if (matchesBlockedKeyword(title + " " + summary, options.blockedKeywords)) continue;
+      const summaryData = formatThreadSummary(excerpt);
+      if (matchesBlockedKeyword(title + " " + summaryData.plain, options.blockedKeywords)) continue;
       const forumInfo = asObject(thread.forum_info);
       const forumName = decodeEntities(forum ?? text(thread.forum_name ?? thread.fname ?? forumInfo?.name)).trim();
       const media = threadMedia(thread, tid);
-      const parts = [title && "<b>" + escapeHtml(title) + "</b>", summary && escapeHtml(summary).replace(/\n/g, "<br>")];
+      const parts = [
+        title && "<b>" + replaceTiebaEmojiShortcodes(escapeHtml(title)) + "</b>",
+        summaryData.html
+      ];
       const repliesCount = numberOrUndefined(thread.reply_num ?? thread.post_num);
       const favouritesCount = agreeCountOf(thread);
       const flags = [
@@ -1151,6 +1277,7 @@
             hasLzIcon: { selector: ".j_floor_lz, .floor_lz_icon", extract: "exists" },
             isBawu: { selector: ".bawu_manager", extract: "exists" },
             userName: { selector: "a.user_name", extract: "text" },
+            userNameHtml: { selector: "a.user_name", extract: "html" },
             userImg: { selector: "img.user_img", extract: "attr", name: "src" },
             panelCount: { selector: "div.j_floor_panel", extract: "attr", name: "data-list-count" },
             panelHtml: { selector: "div.j_floor_panel", extract: "html" }
@@ -1167,8 +1294,9 @@
             const content = text(row.contentHtml);
             const media = floorMedia(content, pid);
             const userNameText = text(row.userName).trim().replace(/[:：]$/, "");
+            const displayNameRichText = richDisplayName(text(row.userNameHtml));
             const portraitFallback = text(info?.portrait).trim() || portraitIdOf(text(row.userImg)) || text(row.userImg).trim();
-            const author = mapUser({
+            const mappedAuthor = mapUser({
               uid: info?.uid ?? info?.user_id,
               name: text(info?.un).trim() || (nested ? userNameText : void 0),
               name_show: text(info?.name_show).trim() || userNameText || void 0,
@@ -1178,6 +1306,7 @@
               handle: "tieba",
               displayName: isTrue(info?.is_annoy) ? "\u533F\u540D\u7528\u6237" : "\u8D34\u5427\u7528\u6237"
             };
+            const author = displayNameRichText ? { ...mappedAuthor, displayNameRichText } : mappedAuthor;
             const floorNum = positiveInt(info?.floor_num ?? text(row.fnAttr)) ?? 0;
             const levelDigits = /^\d+$/.exec(text(row.level).trim())?.[0];
             const isLz = !nested && floorNum === 1 || row.hasLzIcon === true;
@@ -1220,11 +1349,13 @@
       const content = classContent(body, nested ? "span" : "div", nested ? "floor_content" : "content");
       const headerHtml = nested ? body.split(/<span\b[^>]*class=["'][^"']*\bfloor_content\b/i)[0] : body.split(/<div\b[^>]*class=["'][^"']*\bcontent\b/i)[0];
       const media = floorMedia(content, pid);
-      const userNameText = stripTags(classContent(headerHtml, "a", "user_name")).trim().replace(/[:：]$/, "");
+      const userNameHtml = classContent(headerHtml, "a", "user_name");
+      const userNameText = stripTags(userNameHtml).trim().replace(/[:：]$/, "");
+      const displayNameRichText = richDisplayName(userNameHtml);
       const userImgTag = classTag(headerHtml, "img", "user_img")?.[0] ?? "";
       const userImgSrc = attribute(userImgTag, "src");
       const portraitFallback = text(info?.portrait).trim() || portraitIdOf(userImgSrc) || userImgSrc;
-      const author = mapUser({
+      const mappedAuthor = mapUser({
         uid: info?.uid ?? info?.user_id,
         name: text(info?.un).trim() || (nested ? userNameText : void 0),
         name_show: text(info?.name_show).trim() || userNameText || void 0,
@@ -1234,6 +1365,7 @@
         handle: "tieba",
         displayName: isTrue(info?.is_annoy) ? "\u533F\u540D\u7528\u6237" : "\u8D34\u5427\u7528\u6237"
       };
+      const author = displayNameRichText ? { ...mappedAuthor, displayNameRichText } : mappedAuthor;
       const floorNum = positiveInt(info?.floor_num ?? attribute(start[0], "fn")) ?? 0;
       const levelMatch = /<span\b[^>]*class=["'][^"']*\blevel\b[^"']*["'][^>]*>\s*(\d+)\s*<\/span>/i.exec(headerHtml);
       const isLz = !nested && floorNum === 1 || /\b(?:j_floor_lz|floor_lz_icon)\b/i.test(headerHtml);
@@ -1304,7 +1436,7 @@
   function mapFloor(floor, tid, id, parent, forum, context) {
     const thread = !postRef(id)?.pid;
     const chinese = isChineseLocale(context);
-    const title = thread && floor.title ? "<b>" + escapeHtml(floor.title) + "</b><br>" : "";
+    const title = thread && floor.title ? "<b>" + replaceTiebaEmojiShortcodes(escapeHtml(floor.title)) + "</b><br>" : "";
     const authorSubtitle = [
       !parent && floor.index > 1 ? chinese ? floor.index + "\u697C" : "#" + floor.index : "",
       floor.isLz ? chinese ? "\u697C\u4E3B" : "OP" : "",
@@ -1332,6 +1464,77 @@
       sourceLanguages: LANGUAGE
     };
   }
+  function isTiebaInlineEmoji(tag, url) {
+    return /\/tb\/(?:editor|cms\/nickemoji)\//i.test(url) || /(?:^|[\s_-])(?:BDE_Smiley|nicknameEmoji|j_emotion|pb_emoticon|emoticon|emoji)(?:$|[\s_-])/i.test(attribute(tag, "class"));
+  }
+  function formatThreadSummary(excerpt) {
+    const rawString = text(excerpt);
+    if (rawString) {
+      const plain = decodeEntities(rawString).trim();
+      if (!plain) return { plain: "", html: "" };
+      return {
+        plain,
+        html: replaceTiebaEmojiShortcodes(escapeHtml(plain).replace(/\n/g, "<br>"))
+      };
+    }
+    const plainParts = [];
+    const htmlParts = [];
+    for (const entry of asArray(excerpt)) {
+      const part = asObject(entry);
+      if (!part) continue;
+      const partType = text(part.type);
+      const partText = decodeEntities(text(part.text));
+      if (partType === "2") {
+        const name = decodeEntities(text(part.c)).trim() || tiebaEmojiNameById(partText) || "";
+        const url = tiebaEmojiUrlById(partText) ?? (name ? tiebaEmojiUrlByName(name) : void 0);
+        const label = name ? "#(" + name + ")" : "";
+        if (label) plainParts.push(label);
+        if (url) {
+          htmlParts.push('<emoji target="' + escapeHtml(url) + '" alt="' + escapeHtml(label) + '" />');
+        } else if (label) {
+          htmlParts.push(escapeHtml(label));
+        }
+        continue;
+      }
+      if (!partText) continue;
+      plainParts.push(partText);
+      htmlParts.push(replaceTiebaEmojiShortcodes(escapeHtml(partText).replace(/\n/g, "<br>")));
+    }
+    return {
+      plain: plainParts.join("").trim(),
+      html: htmlParts.join("").trim()
+    };
+  }
+  function richDisplayName(rawHtml) {
+    if (!rawHtml || !/<img\b/i.test(rawHtml) || !/\/tb\/cms\/nickemoji\/|\bnicknameEmoji\b/i.test(rawHtml)) {
+      return void 0;
+    }
+    let output = "";
+    let index = 0;
+    let hasEmoji = false;
+    for (const match of rawHtml.matchAll(/<[^>]*>/g)) {
+      const start = match.index ?? 0;
+      if (start > index) {
+        output += escapeHtml(decodeEntities(rawHtml.slice(index, start)));
+      }
+      const tag = match[0];
+      if (/^<img\b/i.test(tag)) {
+        const src = httpsUrl(attribute(tag, "data-original") || attribute(tag, "data-src") || attribute(tag, "src"));
+        if (src && isTiebaInlineEmoji(tag, src)) {
+          const alt = attribute(tag, "alt").trim();
+          output += '<emoji target="' + escapeHtml(src) + '" alt="' + escapeHtml(alt) + '" />';
+          hasEmoji = true;
+        }
+      }
+      index = start + tag.length;
+    }
+    if (index < rawHtml.length) {
+      output += escapeHtml(decodeEntities(rawHtml.slice(index)));
+    }
+    const value = output.replace(/\s+/g, " ").trim().replace(/[:：]$/, "").trim();
+    if (!hasEmoji || !value || value.length > 8192) return void 0;
+    return { format: "html", value };
+  }
   function floorMedia(html, pid) {
     const items = [];
     const signedVideo = classTag(html, "span", "net_search_url");
@@ -1346,7 +1549,7 @@
       const tag = match[0];
       const embedded = attribute(tag, "data-url");
       const url = httpsUrl(attribute(tag, "data-original") || embedded || attribute(tag, "src"));
-      if (!url || /\/tb\/(?:editor|cms\/nickemoji)\//i.test(url) || items.some((item) => item.url === url)) continue;
+      if (!url || isTiebaInlineEmoji(tag, url) || items.some((item) => item.url === url)) continue;
       const isVideo = /^<(?:video|source)\b/i.test(tag);
       items.push({
         id: pid + "-m" + items.length,
@@ -1365,19 +1568,142 @@
     const trimmed = raw.trim();
     if (!trimmed) return void 0;
     const resolved = trimmed.startsWith("/") && !trimmed.startsWith("//") ? TIEBA_ORIGIN + trimmed : trimmed;
-    return httpsUrl(resolved);
+    return httpsUrl(resolved.replace(/ /g, "%20"));
+  }
+  var SUPERSCRIPT_MAP = {
+    "0": "\u2070",
+    "1": "\xB9",
+    "2": "\xB2",
+    "3": "\xB3",
+    "4": "\u2074",
+    "5": "\u2075",
+    "6": "\u2076",
+    "7": "\u2077",
+    "8": "\u2078",
+    "9": "\u2079",
+    "+": "\u207A",
+    "-": "\u207B",
+    "(": "\u207D",
+    ")": "\u207E"
+  };
+  var SUBSCRIPT_MAP = {
+    "0": "\u2080",
+    "1": "\u2081",
+    "2": "\u2082",
+    "3": "\u2083",
+    "4": "\u2084",
+    "5": "\u2085",
+    "6": "\u2086",
+    "7": "\u2087",
+    "8": "\u2088",
+    "9": "\u2089",
+    "+": "\u208A",
+    "-": "\u208B",
+    "(": "\u208D",
+    ")": "\u208E"
+  };
+  function mapUnicodeScript(raw, table) {
+    const value = decodeEntities(raw).trim();
+    if (!value) return void 0;
+    let result = "";
+    for (const ch of value) {
+      const mapped = table[ch];
+      if (!mapped) return void 0;
+      result += mapped;
+    }
+    return result;
+  }
+  function formatCodeBlock(innerHtml) {
+    const plain = decodeEntities(
+      innerHtml.replace(/<br\s*\/?\s*>/gi, "\n").replace(/<[^>]*>/g, "")
+    ).replace(/\r\n?/g, "\n").replace(/^\n/, "").replace(/\n$/, "");
+    if (!plain.trim()) return "";
+    const formatted = plain.split("\n").map((line) => escapeHtml(line.replace(/\t/g, "  ")).replace(/^ +/, (spaces) => "&nbsp;".repeat(spaces.length))).join("<br/>");
+    return "<blockquote><code>" + formatted + "</code></blockquote>";
+  }
+  function convertOrderedLists(html) {
+    const innerOl = /<ol\b([^>]*)>((?:(?!<ol\b|<\/ol>)[\s\S])*)<\/ol>/gi;
+    let current = html;
+    for (let pass = 0; pass < 16; pass += 1) {
+      let changed = false;
+      current = current.replace(innerOl, (_match, attrs, body) => {
+        changed = true;
+        const startAttr = Number.parseInt(attribute(attrs, "start"), 10);
+        let index = Number.isInteger(startAttr) && startAttr > 0 ? startAttr : 1;
+        const items = [];
+        for (const itemMatch of body.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
+          const content = itemMatch[1].trim().replace(/^<p\b[^>]*>([\s\S]*?)<\/p>$/i, "$1").trim();
+          if (!content) continue;
+          items.push("<p>" + index + ". " + content + "</p>");
+          index += 1;
+        }
+        return items.join("");
+      });
+      if (!changed) break;
+    }
+    return current;
+  }
+  function convertTables(html) {
+    return html.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_match, tableBody) => {
+      const rows = [];
+      for (const rowMatch of tableBody.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+        const cells = [];
+        for (const cellMatch of rowMatch[1].matchAll(/<(th|td)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+          const content = cellMatch[2].replace(/<\/(?:p|div)>/gi, " ").replace(/<(?:p|div)\b[^>]*>/gi, "").replace(/\s+/g, " ").trim();
+          cells.push({ header: cellMatch[1].toLowerCase() === "th", content });
+        }
+        if (!cells.length || cells.every((cell) => !cell.content)) continue;
+        const line = cells.map((cell) => cell.content || "-").join(" | ");
+        rows.push(cells.every((cell) => cell.header) ? "<p><b>" + line + "</b></p>" : "<p>" + line + "</p>");
+      }
+      return rows.length ? "<blockquote>" + rows.join("") + "</blockquote>" : "";
+    });
   }
   function displayFloorContent(html) {
-    return html.replace(/<(script|style|video)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<a\b[^>]*\bdata-vhsrc=[^>]*>[\s\S]*?<\/a>/gi, "").replace(/<div\b[^>]*class=["'][^"']*\bj_videoFootDownBtn\b[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, "").replace(/<div\b[^>]*class=["'][^"']*\bpb_less_imgs\b[^"']*["'][^>]*>[\s\S]*$/i, "").replace(/<img\b[^>]*>/gi, (tag) => {
-      const src = httpsUrl(attribute(tag, "src"));
-      if (src && /\/tb\/editor\//i.test(src)) return '<img src="' + escapeHtml(src) + '" alt="' + escapeHtml(attribute(tag, "alt")) + '">';
-      return "";
+    let output = html.replace(/<(script|style|video|noscript|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<a\b[^>]*\bdata-vhsrc=[^>]*>[\s\S]*?<\/a>/gi, "").replace(/<div\b[^>]*class=["'][^"']*\bj_videoFootDownBtn\b[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, "").replace(/<div\b[^>]*class=["'][^"']*\bpb_less_imgs\b[^"']*["'][^>]*>[\s\S]*$/i, "").replace(/<div\b[^>]*class=["'][^"']*\b(?:j_media_thumb_holder|img_placeholder)\b[^"']*["'][^>]*>\s*<\/div>/gi, "").replace(/<span\b[^>]*class=["'][^"']*\bpbimgwapper\b[^"']*["'][^>]*>\s*<\/span>/gi, "");
+    const protectedBlocks = [];
+    output = output.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_match, inner) => {
+      const formatted = formatCodeBlock(inner);
+      if (!formatted) return "";
+      const token = "\0TIEBA_PROTECTED_" + protectedBlocks.length + "\0";
+      protectedBlocks.push(formatted);
+      return token;
+    });
+    output = output.replace(/<div\b[^>]*class=["'][^"']*\bquote\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, "<blockquote>$1</blockquote>").replace(/<sup\b[^>]*>([\s\S]*?)<\/sup>/gi, (_match, inner) => {
+      if (!/<[^>]*>/.test(inner)) {
+        const unicode = mapUnicodeScript(inner, SUPERSCRIPT_MAP);
+        if (unicode) return unicode;
+      }
+      const trimmed = inner.trim();
+      return trimmed ? "<small>" + trimmed + "</small>" : "";
+    }).replace(/<sub\b[^>]*>([\s\S]*?)<\/sub>/gi, (_match, inner) => {
+      if (!/<[^>]*>/.test(inner)) {
+        const unicode = mapUnicodeScript(inner, SUBSCRIPT_MAP);
+        if (unicode) return unicode;
+      }
+      const trimmed = inner.trim();
+      return trimmed ? "<small>" + trimmed + "</small>" : "";
+    });
+    output = convertOrderedLists(output);
+    output = convertTables(output);
+    output = output.replace(/<hr\b[^>]*\/?>/gi, "<center><small>\u2014\u2014\u2014</small></center>").replace(/<img\b[^>]*>/gi, (tag) => {
+      const src = httpsUrl(attribute(tag, "data-original") || attribute(tag, "data-src") || attribute(tag, "src"));
+      if (!src || !isTiebaInlineEmoji(tag, src)) return "";
+      const rawAlt = attribute(tag, "alt").trim();
+      const inferred = !rawAlt ? tiebaEmojiNameByUrl(src) : void 0;
+      const alt = rawAlt || (inferred ? "#(" + inferred + ")" : "");
+      return '<emoji target="' + escapeHtml(src) + '" alt="' + escapeHtml(alt) + '" />';
     }).replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/<a\b[^>]*>/gi, (tag) => {
       const safe = sanitizeTiebaHref(attribute(tag, "href"));
       const stripped = tag.replace(/\s+href\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
       if (!safe) return stripped;
       return stripped.replace(/>$/, ' href="' + escapeHtml(safe) + '">');
-    }).trim();
+    });
+    output = replaceTiebaEmojiShortcodes(output).replace(/(?:<br\s*\/?\s*>\s*){3,}/gi, "<br/><br/>").replace(/^(?:\s|<br\s*\/?\s*>)+|(?:\s|<br\s*\/?\s*>)+$/gi, "").trim();
+    for (let index = 0; index < protectedBlocks.length; index += 1) {
+      output = output.replace("\0TIEBA_PROTECTED_" + index + "\0", () => protectedBlocks[index]);
+    }
+    return output;
   }
   function classTag(html, tag, name) {
     return [...html.matchAll(new RegExp("<" + tag + "\\b[^>]*>", "gi"))].find((match) => attribute(match[0], "class").split(/\s+/).includes(name));
@@ -1862,7 +2188,9 @@
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
   function stripTags(value) {
-    return decodeEntities(value.replace(/<[^>]*>/g, ""));
+    return decodeEntities(
+      value.replace(/<emoji\b[^>]*>/gi, (tag) => attribute(tag, "alt")).replace(/<[^>]*>/g, "")
+    );
   }
   function fail(code, key2, fallback, args) {
     throw flare.error({ code, message: args ? { key: key2, fallback, args } : { key: key2, fallback } });
