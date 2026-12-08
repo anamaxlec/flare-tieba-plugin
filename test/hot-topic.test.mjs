@@ -964,7 +964,7 @@ test("floors, subfloors, nicknames, and thread summaries render Tieba emojis and
       <span class="list_item_time">刚刚</span>
     </li>
     <li tid="3002" fn="2" data-info='{"un":"u2","pid":3002,"floor_num":2,"name_show":"二楼"}' class="j_post_list_item">
-      <div class="content">回复 <a href="/home/main?un= du七弟"> du七弟<img src="//tb1.bdstatic.com/tb/cms/nickemoji/1-25.png" class="nicknameEmoji"/></a> :<img src="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon3.png"/></div>
+      <div class="content">回复 <a href="/home/main?un= du七弟"> du七弟<img src="//tb1.bdstatic.com/tb/cms/nickemoji/1-25.png" class="nicknameEmoji"/></a> :<img src="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon3.png"/><img src="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon125.png"/></div>
       <span class="list_item_time">刚刚</span>
     </li>
   `;
@@ -981,10 +981,11 @@ test("floors, subfloors, nicknames, and thread summaries render Tieba emojis and
     { timelineId: "forum:数码", parameters: { kw: "数码" }, page: { direction: "refresh", limit: 20, parameters: {} } },
     context,
   );
+  const hdBase = "https://cdn.jsdelivr.net/gh/microlong666/tieba_mobile_emotions@3492cf674c7596773d572708e5681603839c4b9b/";
   const cardHtml = forumPage.items[0].post.content.value;
-  assert.ok(cardHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon25.png" alt="#(滑稽)" />'));
-  assert.ok(cardHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon16.png" alt="#(阴险)" />'));
-  assert.ok(cardHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon66.png" alt="" />'));
+  assert.ok(cardHtml.includes(`<emoji target="${hdBase}image_emoticon25.png" alt="#(滑稽)" />`));
+  assert.ok(cardHtml.includes(`<emoji target="${hdBase}image_emoticon16.png" alt="#(阴险)" />`));
+  assert.ok(cardHtml.includes(`<emoji target="${hdBase}image_emoticon66.png" alt="" />`));
   assert.ok(!cardHtml.includes("image_emoticon25<"), "does not leak raw emoticon ID text");
 
   const detail = await plugin.capabilities.post.detail({ key: { id: "88888", host: "tieba.baidu.com" } }, context);
@@ -995,10 +996,10 @@ test("floors, subfloors, nicknames, and thread summaries render Tieba emojis and
     '<emoji target="https://tb1.bdstatic.com/tb/cms/nickemoji/4-1.png" alt="" />鹿目圆',
   );
   const html = main.content.value;
-  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon89.png" alt="#(噗)" />'));
-  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon25.png" alt="#(滑稽)" />'));
-  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon16.png" alt="#(阴险)" />'));
-  assert.ok(html.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon66.png" alt="" />'));
+  assert.ok(html.includes(`<emoji target="${hdBase}image_emoticon89.png" alt="#(噗)" />`));
+  assert.ok(html.includes(`<emoji target="${hdBase}image_emoticon25.png" alt="#(滑稽)" />`));
+  assert.ok(html.includes(`<emoji target="${hdBase}image_emoticon16.png" alt="#(阴险)" />`));
+  assert.ok(html.includes(`<emoji target="${hdBase}image_emoticon66.png" alt="" />`));
   assert.ok(html.includes("#(不存在)#(toString)"));
   assert.ok(!html.includes("pbimgwapper") && !html.includes("img_placeholder"));
   assert.ok(!html.includes("<br/><br/><br/>") && !html.endsWith("<br/>"));
@@ -1018,5 +1019,6 @@ test("floors, subfloors, nicknames, and thread summaries render Tieba emojis and
   const replyHtml = replies.items[0].post.content.value;
   assert.ok(replyHtml.includes('href="https://tieba.baidu.com/home/main?un=%20du七弟"'));
   assert.ok(replyHtml.includes('<emoji target="https://tb1.bdstatic.com/tb/cms/nickemoji/1-25.png" alt="" />'));
-  assert.ok(replyHtml.includes('<emoji target="https://tb2.bdstatic.com/tb/editor/images/client/image_emoticon3.png" alt="#(吐舌)" />'));
+  assert.ok(replyHtml.includes(`<emoji target="${hdBase}image_emoticon3.png" alt="#(吐舌)" />`));
+  assert.ok(replyHtml.includes('<emoji target="https://tb3.bdstatic.com/emoji/image_emoticon125@2x.png" alt="" />'));
 });

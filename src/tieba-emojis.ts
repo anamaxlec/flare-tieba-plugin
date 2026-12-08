@@ -1,5 +1,10 @@
-// Official Baidu Tieba built-in emoticons verified against Tieba mobile smile config & CDN (tb2.bdstatic.com).
-const TIEBA_EMOTICON_CDN = "https://tb2.bdstatic.com/tb/editor/images/client/";
+// Official Baidu Tieba built-in emoticons.
+// Baidu's legacy web CDN serves 30x30 PNGs, which render smaller than 1em on high-DPI Android screens.
+// Use pinned 90x90 official mobile app assets for IDs 1..50 / 61..124 and Baidu tb3 @2x assets for 125..137.
+const TIEBA_EMOTICON_HD_CDN =
+  "https://cdn.jsdelivr.net/gh/microlong666/tieba_mobile_emotions@3492cf674c7596773d572708e5681603839c4b9b/";
+const TIEBA_EMOTICON_TB3_CDN = "https://tb3.bdstatic.com/emoji/";
+const TIEBA_EMOTICON_FALLBACK_CDN = "https://tb2.bdstatic.com/tb/editor/images/client/";
 
 export const TIEBA_EMOTICON_NAME_TO_ID: Readonly<Record<string, string>> = {
   "呵呵": "image_emoticon1",
@@ -74,14 +79,31 @@ const SHORTCODE_PATTERN = /#\(([^()\s<>]{1,12})\)|\(#([^()\s<>]{1,12})\)/g;
 
 export function tiebaEmojiUrlById(rawId: string): string | undefined {
   const clean = rawId.trim().replace(/\.png$/i, "");
-  if (clean === "image_emoticon") return TIEBA_EMOTICON_CDN + "image_emoticon1.png";
-  if (!/^image_emoticon\d{1,3}$/.test(clean)) return undefined;
-  return TIEBA_EMOTICON_CDN + clean + ".png";
+  if (clean === "image_emoticon" || clean === "image_emoticon1") {
+    return TIEBA_EMOTICON_HD_CDN + "image_emoticon.png";
+  }
+  const match = /^image_emoticon(\d{1,3})$/.exec(clean);
+  if (!match) return undefined;
+  const num = Number.parseInt(match[1], 10);
+  if (num === 61) return TIEBA_EMOTICON_HD_CDN + "image_emoticon31.png";
+  if ((num >= 2 && num <= 50) || (num >= 62 && num <= 124)) {
+    return TIEBA_EMOTICON_HD_CDN + "image_emoticon" + num + ".png";
+  }
+  if (num >= 125 && num <= 137) {
+    return TIEBA_EMOTICON_TB3_CDN + "image_emoticon" + num + "@2x.png";
+  }
+  return TIEBA_EMOTICON_FALLBACK_CDN + clean + ".png";
 }
 
 export function tiebaEmojiUrlByName(name: string): string | undefined {
   const id = NAME_TO_ID_MAP.get(name.trim());
-  return id ? TIEBA_EMOTICON_CDN + id + ".png" : undefined;
+  return id ? tiebaEmojiUrlById(id) : undefined;
+}
+
+export function upgradeTiebaEmojiUrl(url: string): string {
+  const match = /\/tb\/editor\/images\/client\/(image_emoticon\d*)\.png(?:[?#]|$)/i.exec(url);
+  if (!match) return url;
+  return tiebaEmojiUrlById(match[1]) ?? url;
 }
 
 export function tiebaEmojiNameById(rawId: string): string | undefined {

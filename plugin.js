@@ -150,7 +150,9 @@
   }
 
   // src/tieba-emojis.ts
-  var TIEBA_EMOTICON_CDN = "https://tb2.bdstatic.com/tb/editor/images/client/";
+  var TIEBA_EMOTICON_HD_CDN = "https://cdn.jsdelivr.net/gh/microlong666/tieba_mobile_emotions@3492cf674c7596773d572708e5681603839c4b9b/";
+  var TIEBA_EMOTICON_TB3_CDN = "https://tb3.bdstatic.com/emoji/";
+  var TIEBA_EMOTICON_FALLBACK_CDN = "https://tb2.bdstatic.com/tb/editor/images/client/";
   var TIEBA_EMOTICON_NAME_TO_ID = {
     "\u5475\u5475": "image_emoticon1",
     "\u54C8\u54C8": "image_emoticon2",
@@ -220,13 +222,29 @@
   var SHORTCODE_PATTERN = /#\(([^()\s<>]{1,12})\)|\(#([^()\s<>]{1,12})\)/g;
   function tiebaEmojiUrlById(rawId) {
     const clean = rawId.trim().replace(/\.png$/i, "");
-    if (clean === "image_emoticon") return TIEBA_EMOTICON_CDN + "image_emoticon1.png";
-    if (!/^image_emoticon\d{1,3}$/.test(clean)) return void 0;
-    return TIEBA_EMOTICON_CDN + clean + ".png";
+    if (clean === "image_emoticon" || clean === "image_emoticon1") {
+      return TIEBA_EMOTICON_HD_CDN + "image_emoticon.png";
+    }
+    const match = /^image_emoticon(\d{1,3})$/.exec(clean);
+    if (!match) return void 0;
+    const num = Number.parseInt(match[1], 10);
+    if (num === 61) return TIEBA_EMOTICON_HD_CDN + "image_emoticon31.png";
+    if (num >= 2 && num <= 50 || num >= 62 && num <= 124) {
+      return TIEBA_EMOTICON_HD_CDN + "image_emoticon" + num + ".png";
+    }
+    if (num >= 125 && num <= 137) {
+      return TIEBA_EMOTICON_TB3_CDN + "image_emoticon" + num + "@2x.png";
+    }
+    return TIEBA_EMOTICON_FALLBACK_CDN + clean + ".png";
   }
   function tiebaEmojiUrlByName(name) {
     const id = NAME_TO_ID_MAP.get(name.trim());
-    return id ? TIEBA_EMOTICON_CDN + id + ".png" : void 0;
+    return id ? tiebaEmojiUrlById(id) : void 0;
+  }
+  function upgradeTiebaEmojiUrl(url) {
+    const match = /\/tb\/editor\/images\/client\/(image_emoticon\d*)\.png(?:[?#]|$)/i.exec(url);
+    if (!match) return url;
+    return tiebaEmojiUrlById(match[1]) ?? url;
   }
   function tiebaEmojiNameById(rawId) {
     const clean = rawId.trim().replace(/\.png$/i, "");
@@ -1692,7 +1710,8 @@
       const rawAlt = attribute(tag, "alt").trim();
       const inferred = !rawAlt ? tiebaEmojiNameByUrl(src) : void 0;
       const alt = rawAlt || (inferred ? "#(" + inferred + ")" : "");
-      return '<emoji target="' + escapeHtml(src) + '" alt="' + escapeHtml(alt) + '" />';
+      const target = upgradeTiebaEmojiUrl(src);
+      return '<emoji target="' + escapeHtml(target) + '" alt="' + escapeHtml(alt) + '" />';
     }).replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/<a\b[^>]*>/gi, (tag) => {
       const safe = sanitizeTiebaHref(attribute(tag, "href"));
       const stripped = tag.replace(/\s+href\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");

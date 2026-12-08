@@ -5,6 +5,7 @@ import {
   tiebaEmojiNameByUrl,
   tiebaEmojiUrlById,
   tiebaEmojiUrlByName,
+  upgradeTiebaEmojiUrl,
 } from "./tieba-emojis";
 
 const TIEBA_HOST = "tieba.baidu.com";
@@ -1647,7 +1648,8 @@ function displayFloorContent(html: string): string {
       const rawAlt = attribute(tag, "alt").trim();
       const inferred = !rawAlt ? tiebaEmojiNameByUrl(src) : undefined;
       const alt = rawAlt || (inferred ? "#(" + inferred + ")" : "");
-      return '<emoji target="' + escapeHtml(src) + '" alt="' + escapeHtml(alt) + '" />';
+      const target = upgradeTiebaEmojiUrl(src);
+      return '<emoji target="' + escapeHtml(target) + '" alt="' + escapeHtml(alt) + '" />';
     })
     .replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
     .replace(/<a\b[^>]*>/gi, (tag) => {
