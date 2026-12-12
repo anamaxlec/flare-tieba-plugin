@@ -143,6 +143,7 @@ test("hot topics open natively and paginate their related threads", async () => 
   const refresh = { direction: "refresh", limit: 2, parameters: {} };
   const hot = await timeline.page({ timelineId: "hot", page: refresh, parameters: {} }, context);
   const { target } = hot.items[0].feed;
+  assert.match(hot.items[0].feed.source.name, /#1$/);
   assert.equal(hot.items[0].feed.title, "本周讨论 &lt;tag&gt;");
   assert.equal(target.type, "post");
   assert.equal(target.key.id, "hot:123");
@@ -156,28 +157,33 @@ test("hot topics open natively and paginate their related threads", async () => 
   const load = (page) => post.context({ key: target.key, page }, context);
   const loadOlder = (cursor) => load({ ...refresh, direction: "older", cursor });
   const first = await load(refresh);
-  assert.deepEqual(Array.from(first.items, ({ post }) => post.key.id), ["hot:123", "21"]);
+  assert.deepEqual(Array.from(first.items, ({ post }) => post.key.id), ["hot:123", "feed:21"]);
   const thread = first.items[1].post;
   assert.match(thread.content.value, /帖子摘要/);
-  assert.equal(thread.sourceChannel.name, "数码吧");
+  assert.equal(thread.sourceChannel, undefined);
+  assert.equal(thread.authorSubtitle, "数码吧");
   assert.equal(thread.repliesCount, 7);
   assert.equal(thread.media[0].url, "https://tiebapic.baidu.com/photo.jpg");
 
   const remainder = await loadOlder(first.olderCursor);
-  assert.deepEqual(Array.from(remainder.items, ({ post }) => post.key.id), ["22"]);
+  assert.deepEqual(Array.from(remainder.items, ({ post }) => post.key.id), ["feed:22"]);
   const second = await loadOlder(remainder.olderCursor);
-  assert.deepEqual(Array.from(second.items, ({ post }) => post.key.id), ["23"]);
+  assert.deepEqual(Array.from(second.items, ({ post }) => post.key.id), ["feed:23"]);
   assert.equal(second.endReached, true);
 
   const recommendations = await timeline.page({ timelineId: "recommend", page: refresh, parameters: {} }, context);
   const recommended = recommendations.items[0];
   assert.equal(recommended.type, "post");
   assert.equal(recommended.post.author.avatarUrl, "https://tiebapic.baidu.com/avatar.jpg");
-  const recommendedKey = recommended.post.key;
+  assert.equal(recommended.post.key.id, "feed:21");
+  const recommendedKey = recommended.post.target.key;
   assert.equal(recommendedKey.id, "21");
   const recommendedDetail = await post.detail({ key: recommendedKey }, context);
   assert.equal(recommendedDetail.post.key.id, recommendedKey.id);
   assert.match(recommendedDetail.post.content.value, /这是主楼全文/);
+  await plugin.__flare.storage.open("options").write({ set: { blockedKeywords: "精选讨论" } });
+  const filtered = await post.contextPage({ key: target.key, tabId: "threads", page: refresh }, context);
+  assert.deepEqual(Array.from(filtered.items, i => i.post.key.id), ["feed:22"]);
   const recommendedReplies = await post.contextPage({ key: recommendedKey, tabId: "all", page: refresh }, context);
   assert.deepEqual(Array.from(recommendedReplies.items, ({ post }) => post.key.id), ["p21_101_0"]);
 });
@@ -256,6 +262,11 @@ test("floors sanitize HTML links, decode entities, parse relative times, and pag
     throw new Error("Unexpected URL: " + url);
   });
 
+  const gallery = loadTiebaPlugin(async ({ url }) => ({ status: 200, headers: {}, body: url.includes("/mo/q/pb")
+    ? floorHtml.replace('pic1.jpg">', 'pic1.jpg"><img src="https://tiebapic.baidu.com/pic2.jpg">')
+    : JSON.stringify({ data: { pic_list: { a: { post_id: 1001, index: 1, img: { original: { url: "https://tiebapic.baidu.com/full/pic1.jpg" } } } } } }) }));
+  const galleryDetail = await gallery.capabilities.post.detail({ key: { id: "12345", host: "tieba.baidu.com" } }, context);
+  assert.deepEqual(Array.from(galleryDetail.post.media, m => m.url), ["https://tiebapic.baidu.com/full/pic1.jpg", "https://tiebapic.baidu.com/pic2.jpg"]);
   const single = await plugin.capabilities.post.context(
     { key: { id: "12345", host: "tieba.baidu.com" }, page: { direction: "refresh", limit: 1, parameters: {} } },
     context,
@@ -276,8 +287,8 @@ test("floors sanitize HTML links, decode entities, parse relative times, and pag
   assert.ok(mainContent.includes("/tb/editor/images/face/i_f01.png"), "Should keep editor emoji");
   assert.ok(!mainContent.includes("pic1.jpg"), "Should strip gallery image from HTML");
   assert.equal(mainPost.media.length, 1);
-  assert.equal(mainPost.sourceChannel.name, "图拉丁 & DIY吧");
-  assert.equal(mainPost.authorSubtitle, "楼主 · 吧务 · Lv.12");
+  assert.equal(mainPost.sourceChannel, undefined);
+  assert.equal(mainPost.authorSubtitle, "图拉丁 & DIY吧 · 楼主 · 吧务 · Lv.12");
   assert.equal(mainPost.favouritesCount, 18);
   assert.deepEqual(JSON.parse(JSON.stringify(mainPost.actions)), [
     { action: "Reply", enabled: false, count: 42 },
@@ -437,7 +448,7 @@ test("forum timeline shows pinned/featured badges, likes, reply subtitles, and s
   assert.equal(forumPage.items[0].type, "post");
   assert.equal(forumPage.items[0].presentation.message.text, "置顶 · 精品");
   assert.equal(forumPage.items[0].presentation.message.icon, "Featured");
-  assert.equal(forumPage.items[0].post.authorSubtitle, undefined);
+  assert.equal(forumPage.items[0].post.authorSubtitle, "");
   assert.equal(forumPage.items[0].post.sourceChannel, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(forumPage.items[0].post.actions)), [
     { action: "Reply", enabled: false, count: 45 },
@@ -455,7 +466,19 @@ test("forum timeline shows pinned/featured badges, likes, reply subtitles, and s
   assert.equal(search.items[0].type, "feed");
   assert.equal(search.items[0].feed.title, "显卡吧");
   assert.match(search.items[0].feed.description.value, /关注 28\.7W · 帖子 72\.4W/);
-  assert.ok(Date.parse(search.items[0].feed.createdAt) > Date.parse("2020-01-01T00:00:00Z"));
+  assert.equal(Date.parse(search.items[0].feed.createdAt), 0);
+  const find = async query => {
+    const result = await plugin.capabilities.search.posts(
+      { query, page: { direction: "refresh", limit: 20, parameters: {} } }, context,
+    );
+    return Array.from(result.items, item => item.post.target.key.id);
+  };
+  assert.deepEqual(await find("吧:显卡 水贴"), ["103"]);
+  assert.deepEqual(await find("精品:显卡"), ["101"]);
+  await plugin.__flare.storage.open("options").write({
+    set: { blockedUsers: "mod", blockedForums: "显卡", hidePinned: true },
+  });
+  assert.deepEqual(await find("吧:显卡"), ["103"]);
 });
 
 test("C2: a forum timeline retries a transient connection failure once", async () => {
@@ -482,7 +505,7 @@ test("C2: a forum timeline retries a transient connection failure once", async (
   });
 
   const page = await plugin.capabilities.timeline.page(request, context);
-  assert.equal(page.items[0].post.key.id, "101");
+  assert.equal(page.items[0].post.key.id, "forum:101");
   assert.deepEqual(requests, [
     origin + "/mo/q/frs?kw=" + encodeURIComponent("显卡") + "&pn=0",
     origin + "/mo/q/frs?kw=" + encodeURIComponent("显卡") + "&pn=0",
@@ -691,6 +714,12 @@ test("post contextTabs and contextPage support OP-only, descending order, inline
   assert.deepEqual(Array.from(leafTabs.tabs), []);
 
   // Hot topic contextPage excludes root topic post (already shown via post.detail).
+  await plugin.__flare.storage.open("options").write({ set: { showLevels: false } });
+  const jump = await plugin.capabilities.search.posts({
+    query: "楼层:999 32", page: { direction: "refresh", limit: 20, parameters: {} },
+  }, context);
+  assert.equal(jump.items[0].post.key.id, "p999_1032_30");
+  assert.equal(jump.items[0].post.authorSubtitle, "32楼 · 楼主");
   const hotTabs = await post.contextTabs({ key: { id: "hot:123", host: "tieba.baidu.com" } }, context);
   assert.deepEqual(Array.from(hotTabs.tabs, (t) => t.id), ["threads"]);
 });
@@ -828,6 +857,11 @@ test("v2 read-only manifest, timelinePage forum browsing, sessionChallenge, UA/S
 
   // Completing challenge merges cookies + UA and restores access
   blocked = false;
+  const mismatch = loadTiebaPlugin(async () => ({ status: 200, headers: {}, body: JSON.stringify({ data: { is_login: 1, uid: 999 } }) }));
+  await assert.rejects(mismatch.capabilities.sessionChallenge.complete({
+    cookies: { cookies: [{ name: "BDUSS", value: "mock", sourceUrl: origin + "/" }] }
+  }, accountContext), { code: "AuthenticationRequired" });
+  assert.equal(mismatch.__getCredential().cookies.length, 0);
   const completed = await plugin.capabilities.sessionChallenge.complete(
     {
       challengeUrl: "https://tieba.baidu.com/mo/q/frs?kw=%E6%95%B0%E7%A0%81",
@@ -860,7 +894,7 @@ test("v2 read-only manifest, timelinePage forum browsing, sessionChallenge, UA/S
     accountContext,
   );
   assert.equal(forumList.items.length, 1);
-  assert.equal(forumList.items[0].post.key.id, "503");
+  assert.equal(forumList.items[0].post.key.id, "forum:503");
 
   const tabs = await plugin.capabilities.post.contextTabs({ key: { id: "503", host: "tieba.baidu.com" } }, accountContext);
   assert.equal(tabs.tabs[0].filter.defaultOptionId, "desc");
@@ -1021,4 +1055,44 @@ test("floors, subfloors, nicknames, and thread summaries render Tieba emojis and
   assert.ok(replyHtml.includes('<emoji target="https://tb1.bdstatic.com/tb/cms/nickemoji/1-25.png" alt="" />'));
   assert.ok(replyHtml.includes(`<emoji target="${hdBase}image_emoticon3.png" alt="#(吐舌)" />`));
   assert.ok(replyHtml.includes('<emoji target="https://tb3.bdstatic.com/emoji/image_emoticon125@2x.png" alt="" />'));
+});
+
+test("C2: forum subtitles use known bios by UID, preserve views and avoid extra profile requests", async () => {
+  const context = { scope: "guest", origin: "https://tieba.baidu.com", locale: "zh-Hans", credentialAvailable: false };
+  const page = { direction: "refresh", limit: 20, parameters: {} };
+  const user = { name: "test_user", name_show: "吧友", id: 567, level_id: 8 };
+  const rows = [
+    { tid: 1, title: "同一标题#(滑稽)", abstract: "同一标题#(滑稽)", author: user, view_num: 432 },
+    { tid: 2, title: "同名用户", author: { name_show: "吧友", id: 568 }, view_num: "177" },
+    { tid: 3, title: "带签名", author: { id: 569, name_show: "吧友", intro: "来自列表" }, view_num: 49 },
+  ];
+  let queries = 0;
+  const plugin = loadTiebaPlugin(async ({ url }) => {
+    const path = new URL(url).pathname;
+    if (path === "/mo/q/frs") {
+      return { status: 200, headers: {}, body: 'thread_list: ' + JSON.stringify(rows) + ', page: {"req_num":30,"total_page":1}' };
+    }
+    assert.equal(path, "/mo/q/search/user");
+    queries++;
+    return { status: 200, headers: {}, body: JSON.stringify({
+      no: 0, data: { exactMatch: { ...user, intro: "喜欢摄影\n &amp; 旅行" } },
+    }) };
+  });
+  const load = async (scope = context) => (await plugin.capabilities.timeline.page({
+    timelineId: "forum:摄影", parameters: { kw: "摄影" }, page,
+  }, scope)).items.map(item => item.post);
+  const initial = await load();
+  assert.equal(initial[0].authorSubtitle, "Lv.8 · 432 次浏览");
+  assert.equal(initial[0].sourceChannel, undefined);
+  assert.equal(initial[0].content.value.match(/<emoji /g).length, 1);
+  assert.equal(initial[2].authorSubtitle, "来自列表");
+  assert.equal(queries, 0);
+  await plugin.capabilities.profile.byHandle({ handle: user.name }, context);
+  const next = await load();
+  assert.equal(next[0].authorSubtitle, "Lv.8 · 喜欢摄影 & 旅行");
+  assert.equal(next[1].authorSubtitle, "177 次浏览");
+  assert.equal((await load({ ...context, accountId: "different" }))[0].authorSubtitle, "Lv.8 · 432 次浏览");
+  await plugin.__flare.storage.open("options").write({ set: { showSignatures: false, showLevels: false } });
+  assert.equal((await load())[0].authorSubtitle, "432 次浏览");
+  assert.equal(queries, 1);
 });

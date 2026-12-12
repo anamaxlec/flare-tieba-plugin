@@ -1,6 +1,6 @@
 {
   "name": "dev.maxlec.tieba",
-  "version": "0.2.2",
+  "version": "0.3.0-beta.3",
   "private": true,
   "scripts": {
     "check": "tsc --noEmit",

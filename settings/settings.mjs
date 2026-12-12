@@ -1,219 +1,143 @@
 import { connectSettings } from "./sdk.mjs";
 
-const DEFAULTS = {
-  hideAds: true,
-  defaultThreadOrder: "asc",
-  loadOriginalImages: true,
-  showSubfloorPreviews: true,
-  blockedKeywords: "",
-  settingsTheme: "light",
+const english = {
+  "title": "Tieba",
+  "group0": "Forum",
+  "forumSort": "Forum order and filtering",
+  "forumSortHint": "Search \u201c\u5427:forum keyword\u201d to filter pages or \u201c\u697c\u5c42:threadID 32\u201d to find a floor.",
+  "forumSortreply": "Last reply",
+  "forumSortnew": "Newest within page",
+  "forumSortfeatured": "Featured within pages",
+  "hidePinned": "Hide pinned posts",
+  "hideAds": "Hide ads and live streams",
+  "group1": "Reading",
+  "defaultThreadOrder": "Reply order",
+  "defaultThreadOrderasc": "Oldest first",
+  "defaultThreadOrderdesc": "Newest first",
+  "showSignatures": "Show forum signatures",
+  "showSignaturesHint": "Uses profiles viewed or found in search within 7 days. Shows views when unavailable.",
+  "showLevels": "Show user levels",
+  "loadOriginalImages": "Load original images",
+  "loadOriginalImagesHint": "Turn off to skip the album request.",
+  "showSubfloorPreviews": "Preview replies",
+  "showSubfloorPreviewsHint": "Keep the replies link when previews are off.",
+  "group2": "Local filters",
+  "blockedForums": "Blocked forums",
+  "blockedForumsHint": "Separate names with commas or new lines. Direct visits still work.",
+  "blockedUsers": "Blocked users",
+  "blockedUsersHint": "Enter names or IDs separated by commas or new lines.",
+  "blockedKeywords": "Blocked keywords",
+  "blockedKeywordsHint": "Match titles or previews. Separate entries with commas or new lines.",
+  "reset": "Reset defaults"
 };
-
-const COPY = {
-  zh: {
-    title: "贴吧",
-    readonlyBadge: "只读模式",
-    subtitle: "不含点赞、关注、回帖与发帖，降低账号风控风险",
-    sectionFeed: "列表过滤",
-    hideAdsLabel: "过滤推广与广告帖",
-    hideAdsHint: "跳过推荐与吧内列表中的推广、商业广告和直播卡片",
-    keywordsLabel: "关键词屏蔽",
-    keywordsPlaceholder: "例如：广告, 推广",
-    keywordsHint: "标题或摘要包含任意关键词时自动隐藏，支持换行或逗号分隔",
-    applyKeywords: "应用屏蔽词",
-    sectionDetail: "看帖体验",
-    orderLabel: "帖子回复默认排序",
-    orderHint: "进入帖子详情时优先选中的楼层顺序",
-    orderAsc: "正序",
-    orderDesc: "倒序",
-    originalsLabel: "自动拉取相册原图",
-    originalsHint: "关闭可少发一次相册接口请求，提速并减少触发百度验证",
-    subfloorLabel: "显示楼中楼预览",
-    subfloorHint: "在楼层下方附带最多两条楼中楼回复预览和跳转入口",
-    reset: "恢复默认设置",
-    saved: "设置已保存",
-    resetDone: "已恢复默认设置",
-    conflict: "设置已在别处更改，已同步最新值",
-    themeToDark: "深色",
-    themeToLight: "浅色",
-    unavailable: "无法连接 Flare 设置桥接：",
-  },
-  en: {
-    title: "Tieba",
-    readonlyBadge: "Read-only",
-    subtitle: "No likes, follows, replies, or posting to keep accounts safe",
-    sectionFeed: "Feed Filtering",
-    hideAdsLabel: "Filter promoted / ad threads",
-    hideAdsHint: "Skip commercial ads and live-stream cards in lists",
-    keywordsLabel: "Blocked keywords",
-    keywordsPlaceholder: "e.g. promo, spam",
-    keywordsHint: "Hide threads matching any keyword (comma or newline separated)",
-    applyKeywords: "Apply",
-    sectionDetail: "Reading",
-    orderLabel: "Default reply order",
-    orderHint: "Initial floor order when opening a thread",
-    orderAsc: "Oldest first",
-    orderDesc: "Newest first",
-    originalsLabel: "Load full-resolution album photos",
-    originalsHint: "Disable to skip the extra album request and reduce anti-bot triggers",
-    subfloorLabel: "Show subfloor reply previews",
-    subfloorHint: "Display up to two nested replies under each floor",
-    reset: "Reset defaults",
-    saved: "Settings saved",
-    resetDone: "Defaults restored",
-    conflict: "Settings changed elsewhere; reloaded latest values",
-    themeToDark: "Dark",
-    themeToLight: "Light",
-    unavailable: "Unable to connect to Flare settings bridge: ",
-  },
-};
-
-const isZh = (navigator.language || "").toLowerCase().startsWith("zh");
-const copy = isZh ? COPY.zh : COPY.en;
-document.documentElement.lang = isZh ? "zh-Hans" : "en";
-document.title = copy.title;
-
-for (const node of document.querySelectorAll("[data-i18n]")) {
-  const key = node.getAttribute("data-i18n");
-  if (key && key in copy) node.textContent = copy[key];
+const zh = navigator.language.toLowerCase().startsWith("zh");
+if (!zh) {
+  document.documentElement.lang = "en";
+  document.title = english.title;
+  for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = english[el.dataset.i18n];
 }
 
-const snackbar = document.querySelector("#snackbar");
-const themeToggle = document.querySelector("#themeToggle");
-const saveKeywordsBtn = document.querySelector("#saveKeywords");
-const resetBtn = document.querySelector("#reset");
-const keywordChips = document.querySelector("#keywordChips");
-const inputs = {
-  hideAds: document.querySelector("#hideAds"),
-  loadOriginalImages: document.querySelector("#loadOriginalImages"),
-  showSubfloorPreviews: document.querySelector("#showSubfloorPreviews"),
-  blockedKeywords: document.querySelector("#blockedKeywords"),
-};
-inputs.blockedKeywords.placeholder = copy.keywordsPlaceholder;
-
-let current = { ...DEFAULTS };
+const controls = [...document.querySelectorAll("input,textarea,select")];
+const theme = document.querySelector("#themeToggle");
+const reset = document.querySelector("#reset");
+const snack = document.querySelector("#snackbar");
+const valueOf = el => el.type === "checkbox" ? el.checked : el.value;
+const defaults = Object.fromEntries(controls.map(el => [el.id, valueOf(el)]));
 let store;
 let revision;
-let snackTimer;
+let timer;
+let queue = Promise.resolve();
 
-function showSnack(message) {
-  snackbar.textContent = message;
-  snackbar.classList.add("visible");
-  clearTimeout(snackTimer);
-  snackTimer = setTimeout(() => snackbar.classList.remove("visible"), 2200);
+function notify(text) {
+  snack.textContent = text;
+  snack.classList.add("visible");
+  clearTimeout(timer);
+  timer = setTimeout(() => snack.classList.remove("visible"), 2200);
 }
 
-function renderChips(raw) {
-  keywordChips.textContent = "";
-  const list = raw.split(/[\r\n,，]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8);
-  for (const kw of list) {
-    const chip = document.createElement("span");
-    chip.className = "kw-chip";
-    chip.textContent = kw;
-    keywordChips.appendChild(chip);
+function setTheme(mode) {
+  document.documentElement.dataset.theme = mode;
+  theme.textContent = mode === "dark" ? (zh ? "☀ 浅色" : "☀ Light") : (zh ? "☾ 深色" : "☾ Dark");
+}
+
+function syncControls() {
+  for (const el of controls) {
+    if (el.tagName === "SELECT") el.title = el.selectedOptions[0]?.textContent || "";
   }
 }
 
-function applyTheme(theme) {
-  const resolved = theme === "dark" ? "dark" : "light";
-  document.documentElement.dataset.theme = resolved;
-  themeToggle.textContent = resolved === "dark" ? "☀ " + copy.themeToLight : "☾ " + copy.themeToDark;
-}
-
-function applySegmented(groupName, value) {
-  const container = document.querySelector(`[data-group="${groupName}"]`);
-  if (!container) return;
-  for (const btn of container.querySelectorAll(".m3-seg-btn")) {
-    btn.setAttribute("aria-checked", String(btn.dataset.value === value));
+function apply(values) {
+  for (const el of controls) {
+    const value = values[el.id] ?? defaults[el.id];
+    if (el.type === "checkbox") el.checked = value === true;
+    else if (el.tagName === "SELECT") el.value = [...el.options].some(o => o.value === value) ? value : defaults[el.id];
+    else el.value = typeof value === "string" ? value : "";
   }
-}
-
-function applyValues(values) {
-  current = {
-    hideAds: typeof values.hideAds === "boolean" ? values.hideAds : DEFAULTS.hideAds,
-    defaultThreadOrder: values.defaultThreadOrder === "desc" ? "desc" : "asc",
-    loadOriginalImages: typeof values.loadOriginalImages === "boolean"
-      ? values.loadOriginalImages
-      : DEFAULTS.loadOriginalImages,
-    showSubfloorPreviews: typeof values.showSubfloorPreviews === "boolean"
-      ? values.showSubfloorPreviews
-      : DEFAULTS.showSubfloorPreviews,
-    blockedKeywords: typeof values.blockedKeywords === "string"
-      ? values.blockedKeywords
-      : DEFAULTS.blockedKeywords,
-    settingsTheme: values.settingsTheme === "dark" ? "dark" : "light",
-  };
-  inputs.hideAds.checked = current.hideAds;
-  inputs.loadOriginalImages.checked = current.loadOriginalImages;
-  inputs.showSubfloorPreviews.checked = current.showSubfloorPreviews;
-  inputs.blockedKeywords.value = current.blockedKeywords;
-  renderChips(current.blockedKeywords);
-  applySegmented("defaultThreadOrder", current.defaultThreadOrder);
-  applyTheme(current.settingsTheme);
+  setTheme(values.settingsTheme === "dark" ? "dark" : "light");
+  syncControls();
 }
 
 async function reload() {
   const snapshot = await store.read();
   revision = snapshot.revision;
-  applyValues(snapshot.values || {});
+  apply(snapshot.values || {});
 }
 
-async function savePatch(patch, toast = copy.saved) {
-  const next = { ...current, ...patch };
-  try {
-    const result = await store.write({ set: next }, { expectedRevision: revision });
+function save(patch) {
+  queue = queue.then(async () => {
+    const result = await store.write({ set: patch }, { expectedRevision: revision });
     revision = result.revision;
-    current = next;
-    showSnack(toast);
-  } catch (error) {
-    if (error && error.code === "storage.conflict") {
-      await reload();
-      showSnack(copy.conflict);
-    } else {
-      showSnack(error && error.message ? error.message : String(error));
-    }
-  }
+    notify(zh ? "设置已保存" : "Saved");
+  }).catch(async error => {
+    try { await reload(); } catch { disable(true); }
+    notify(error?.code === "storage.conflict"
+      ? (zh ? "设置已更改，请重试" : "Settings changed. Try again.")
+      : (zh ? "保存失败" : "Unable to save"));
+  });
 }
 
+function disable(value) {
+  for (const el of [...controls, reset, theme]) el.disabled = value;
+}
+
+disable(true);
 try {
   const sdk = await connectSettings();
   store = sdk.storage.open("options");
   await reload();
-
-  inputs.hideAds.addEventListener("change", () => savePatch({ hideAds: inputs.hideAds.checked }));
-  inputs.loadOriginalImages.addEventListener("change", () => savePatch({ loadOriginalImages: inputs.loadOriginalImages.checked }));
-  inputs.showSubfloorPreviews.addEventListener("change", () => savePatch({ showSubfloorPreviews: inputs.showSubfloorPreviews.checked }));
-
-  for (const btn of document.querySelectorAll('[data-group="defaultThreadOrder"] .m3-seg-btn')) {
-    btn.addEventListener("click", () => {
-      const value = btn.dataset.value === "desc" ? "desc" : "asc";
-      applySegmented("defaultThreadOrder", value);
-      savePatch({ defaultThreadOrder: value });
+  disable(false);
+  for (const el of controls) {
+    if (el.tagName === "TEXTAREA") {
+      let timer;
+      const flush = () => {
+        if (!timer) return;
+        clearTimeout(timer);
+        timer = undefined;
+        save({ [el.id]: el.value });
+      };
+      el.addEventListener("input", event => {
+        clearTimeout(timer);
+        timer = event.isComposing ? undefined : setTimeout(flush, 350);
+      });
+      el.addEventListener("blur", flush);
+      document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
+      continue;
+    }
+    el.addEventListener("change", () => {
+      syncControls();
+      save({ [el.id]: valueOf(el) });
     });
   }
-
-  inputs.blockedKeywords.addEventListener("input", () => renderChips(inputs.blockedKeywords.value));
-  saveKeywordsBtn.addEventListener("click", () => {
-    const trimmed = inputs.blockedKeywords.value.trim();
-    inputs.blockedKeywords.value = trimmed;
-    renderChips(trimmed);
-    savePatch({ blockedKeywords: trimmed });
+  theme.addEventListener("click", () => {
+    const settingsTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    setTheme(settingsTheme);
+    save({ settingsTheme });
   });
-
-  themeToggle.addEventListener("click", () => {
-    const nextTheme = current.settingsTheme === "dark" ? "light" : "dark";
-    applyTheme(nextTheme);
-    savePatch({ settingsTheme: nextTheme });
+  reset.addEventListener("click", () => {
+    const values = { ...defaults, settingsTheme: document.documentElement.dataset.theme };
+    apply(values);
+    save(values);
   });
-
-  resetBtn.addEventListener("click", async () => {
-    const preservedTheme = current.settingsTheme;
-    const defaults = { ...DEFAULTS, settingsTheme: preservedTheme };
-    applyValues(defaults);
-    await savePatch(defaults, copy.resetDone);
-  });
-} catch (error) {
-  saveKeywordsBtn.disabled = true;
-  resetBtn.disabled = true;
-  showSnack(copy.unavailable + (error && error.message ? error.message : String(error)));
+} catch {
+  notify(zh ? "请在 Flare 插件设置中打开" : "Open in Flare plugin settings");
 }

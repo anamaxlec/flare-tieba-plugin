@@ -59,6 +59,12 @@ type TiebaCookie = { name: string; value: string };
 type TiebaSession = { cookies: TiebaCookie[]; userAgent?: string };
 type PluginOptions = {
   hideAds: boolean;
+  hidePinned: boolean;
+  showLevels: boolean;
+  showSignatures: boolean;
+  blockedForums: string[];
+  blockedUsers: string[];
+  forumSort: "reply" | "new" | "featured";
   defaultThreadOrder: "asc" | "desc";
   loadOriginalImages: boolean;
   showSubfloorPreviews: boolean;
@@ -67,6 +73,12 @@ type PluginOptions = {
 
 const DEFAULT_OPTIONS: PluginOptions = {
   hideAds: true,
+  hidePinned: false,
+  showLevels: true,
+  showSignatures: true,
+  blockedForums: [],
+  blockedUsers: [],
+  forumSort: "reply",
   defaultThreadOrder: "asc",
   loadOriginalImages: true,
   showSubfloorPreviews: true,
@@ -248,7 +260,7 @@ defineFlareSocialPlugin({
         const topicId = hotTopicId(id);
         if (!topicId) return { post: await loadPostDetail(id, context) };
         const data = await fetchHotTopic(topicId, 1, "0", context);
-        const firstThreadTime = mapThreads(extractHotTopicThreads(data).threads, undefined, context)[0]?.post.createdAt;
+        const firstThreadTime = mapThreads(extractHotTopicThreads(data).threads, undefined, context, true, await readOptions())[0]?.post.createdAt;
         return { post: hotTopicPost(topicId, data.topic_info, firstThreadTime) };
       },
       async contextTabs({ key: { id } }) {
@@ -290,20 +302,20 @@ defineFlareSocialPlugin({
         if (!ref) fail("NotFound", "error.postNotFound", "Post not found");
         if (ref.parent) return { items: [], endReached: true };
         const page = request.page;
+        const options = await readOptions();
         if (ref.pid) {
           const { batch, skip } = pagePosition(page, 0);
           const loaded = await loadSubfloors(ref.tid, ref.pid, batch, context);
           const parent: ParentFloor = { pid: ref.pid, key: id, offset: ref.offset ?? 0 };
-          const items: TimelineItemV1[] = loaded.floors.map((floor) => ({
+          const items: TimelineItemV1[] = loaded.floors.filter(floor => !blockedUser(floor.author, options)).map((floor) => ({
             type: "post" as const,
             post: {
-              ...mapFloor(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, parent), parent, undefined, context),
+              ...mapFloor(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, parent), parent, undefined, context, options.showLevels),
               replyTo: undefined,
             },
           }));
           return pageRows(items, page, { batch, skip }, loaded.nextOffset !== undefined, loaded.nextOffset);
         }
-        const options = await readOptions();
         const seeLz = request.tabId === "lz";
         const desc = request.filterId === "desc" || (!request.filterId && options.defaultThreadOrder === "desc");
         if (desc) {
@@ -311,8 +323,8 @@ defineFlareSocialPlugin({
         }
         const { batch, skip } = pagePosition(page, 0);
         const loaded = await loadFloors(ref.tid, batch, context, seeLz);
-        const items = loaded.floors.filter(({ index }) => index !== 1).map((floor) =>
-          floorItem(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, undefined, seeLz), context, options.showSubfloorPreviews),
+        const items = loaded.floors.filter(floor => floor.index !== 1 && !blockedUser(floor.author, options)).map((floor) =>
+          floorItem(floor, ref.tid, replyKey(ref.tid, floor.pid, batch, undefined, seeLz), context, options),
         );
         return pageRows(items, page, { batch, skip }, loaded.nextOffset !== undefined, loaded.nextOffset);
       },
@@ -332,12 +344,12 @@ defineFlareSocialPlugin({
         const options = await readOptions();
         const parent = ref.pid ? { pid: ref.pid, key: id, offset: ref.offset ?? 0 } : undefined;
         const loaded = await (parent ? loadSubfloors(ref.tid, parent.pid, batch, context) : loadFloors(ref.tid, batch, context));
-        const items = loaded.floors.filter(({ index }) => parent || index !== 1).map((floor) => {
+        const items = loaded.floors.filter(floor => (parent || floor.index !== 1) && !blockedUser(floor.author, options)).map((floor) => {
           const floorId = replyKey(ref.tid, floor.pid, batch, parent);
           // The selected floor is already a row in this page.
           return parent
-            ? { type: "post" as const, post: { ...mapFloor(floor, ref.tid, floorId, parent, undefined, context), replyTo: undefined } }
-            : floorItem(floor, ref.tid, floorId, context, options.showSubfloorPreviews);
+            ? { type: "post" as const, post: { ...mapFloor(floor, ref.tid, floorId, parent, undefined, context, options.showLevels), replyTo: undefined } }
+            : floorItem(floor, ref.tid, floorId, context, options);
         });
         const limit = Math.max(1, page.limit);
         const replyLimit = Math.max(0, limit - Number(refresh));
@@ -385,8 +397,8 @@ async function loadDescendingThreadFloors(
   const pageSize = loaded.pageSize ?? 30;
   const items: TimelineItemV1[] = [...loaded.floors]
     .reverse()
-    .filter(({ index }) => index !== 1)
-    .map((floor) => floorItem(floor, tid, replyKey(tid, floor.pid, pbOffset, undefined, seeLz), context, options.showSubfloorPreviews));
+    .filter(floor => floor.index !== 1 && !blockedUser(floor.author, options))
+    .map((floor) => floorItem(floor, tid, replyKey(tid, floor.pid, pbOffset, undefined, seeLz), context, options));
   const hasMore = pbOffset > 0;
   const nextOffset = Math.max(0, pbOffset - pageSize);
   return pageRows(items, page, { batch: pbOffset, skip }, hasMore, nextOffset);
@@ -455,13 +467,27 @@ async function completeSessionChallenge(
   if (!data || !isTrue(data.is_login ?? user?.is_login)) {
     fail("AuthenticationRequired", "error.sessionExpired", "Tieba session expired. Please sign in again.");
   }
-  const finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(response.headers));
+  let verifiedId = numericId(user?.uid || user?.id || user?.user_id || data.uid);
+  let finalCookies = mergeCookieUpdates(mergedCookies, parseSetCookieHeaders(response.headers));
+  if (!verifiedId || verifiedId === "0") {
+    const catalog = await hostRequest(context.origin + CATALOG_PATH, { cookies: finalCookies, userAgent });
+    if (catalog.status !== 200) return { type: "pending" };
+    const profile = asObject(asObject(parseJsonObject(catalog.body)?.data)?.user_info);
+    if (!isTrue(profile?.is_login)) return { type: "pending" };
+    verifiedId = numericId(profile?.id);
+    finalCookies = mergeCookieUpdates(finalCookies, parseSetCookieHeaders(catalog.headers));
+  }
+  if (!verifiedId || verifiedId === "0" || verifiedId !== context.accountId) {
+    fail("AuthenticationRequired", "error.accountMismatch", "Verify the original Tieba account");
+  }
   const nextCredential: JsonValue = {
     ...baseObj,
     cookies: finalCookies,
     ...(userAgent ? { userAgent } : {}),
   } as JsonValue;
-  await replaceCredentialOptimistic(nextCredential, snapshot.revision);
+  if (!snapshot.revision || !await flare.credential.replace(nextCredential, { expectedRevision: snapshot.revision })) {
+    return { type: "pending" };
+  }
   return { type: "completed" };
 }
 
@@ -587,7 +613,7 @@ async function hotTopics(context: PluginInvocationContextV1): Promise<{ type: "f
   const options = await readOptions();
   const data = await requestData("/hottopic/browse/topicList", context);
   const entries = asArray(asObject(data.bang_topic)?.topic_list);
-  return entries.flatMap((value) => {
+  return entries.flatMap((value, index) => {
     const topic = asObject(value);
     const id = numericId(topic?.topic_id);
     const title = decodeEntities(text(topic?.topic_name)).trim();
@@ -597,7 +623,7 @@ async function hotTopics(context: PluginInvocationContextV1): Promise<{ type: "f
     const summary = decodeEntities(text(topic.topic_desc ?? topic.abstract)).trim();
     if (matchesBlockedKeyword(title + " " + summary, options.blockedKeywords)) return [];
     const parsedTime = isoFromEpoch(topic.create_time ?? topic.update_time);
-    const createdAt = parsedTime ?? postTime();
+    const createdAt = parsedTime ?? new Date(0).toISOString();
     if (parsedTime) rememberHotTopicTime(id, parsedTime);
     return [{
       type: "feed",
@@ -605,7 +631,7 @@ async function hotTopics(context: PluginInvocationContextV1): Promise<{ type: "f
         url,
         title,
         createdAt,
-        source: { name: chinese ? "贴吧热议" : "Tieba Hot" },
+        source: { name: (chinese ? "热榜 " : "Hot ") + "#" + (index + 1) },
         target: { type: "post", key: key("hot:" + id) },
         description: summary ? { format: "plain", value: summary } : undefined,
         media: picture ? { id: "hot-" + id, type: "image", url: picture } : undefined,
@@ -691,8 +717,8 @@ async function loadHotTopic(
   const data = await fetchHotTopic(id, batch, lastId, context);
   const { threads, featured } = extractHotTopicThreads(data, batch === 1 ? pinnedId : "done");
   const resolvedFeatured = batch === 1 ? featured : pinnedId;
-  const related = mapThreads(threads, undefined, context);
-  const rows: TimelineItemV1[] = related.filter(({ post }) => batch === 1 || post.key.id !== resolvedFeatured).map(threadPost);
+  const related = mapThreads(threads, undefined, context, true, await readOptions());
+  const rows: TimelineItemV1[] = related.filter(({ post }) => batch === 1 || post.key.id !== "feed:" + resolvedFeatured).map(threadPost);
   if (includeRoot && batch === 1) rows.unshift({ type: "post", post: hotTopicPost(id, data.topic_info, related[0]?.post.createdAt) });
 
   const limit = Math.max(1, page.limit);
@@ -722,10 +748,35 @@ async function loadRecommendations(
   return pageRows(items.map(threadPost), page, position, hasMore);
 }
 
-async function loadForum(forum: string, page: PageRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
+async function loadForum(
+  forum: string, page: PageRequestV1, context: PluginInvocationContextV1,
+  query = "", sort?: PluginOptions["forumSort"],
+): Promise<PageV1<TimelineItemV1>> {
   const options = await readOptions();
+  const signatures = options.showSignatures ? await cachedSignatures(context) : undefined;
+  const mode = sort ?? options.forumSort;
   const position = pagePosition(page, 0);
-  const path = "/mo/q/frs?kw=" + encodeURIComponent(forum) + "&pn=" + position.batch;
+  for (let attempt = 0; ; attempt++) {
+    const batch = await forumBatch(forum, position.batch, context);
+    const rows = batch.list.filter(row => mode !== "featured" || isTrue(asObject(row)?.is_good));
+    if (mode === "new") rows.sort((a, b) => {
+      const left = asObject(a);
+      const right = asObject(b);
+      return Number(isTrue(right?.is_top)) - Number(isTrue(left?.is_top)) ||
+        (numberOrUndefined(right?.create_time) ?? 0) - (numberOrUndefined(left?.create_time) ?? 0);
+    });
+    const items = mapThreads(rows, forum, context, false, options, signatures)
+      .filter(({ post }) => !query || stripTags(post.content.value).toLowerCase().includes(query.toLowerCase()))
+      .map(threadPost);
+    const result = pageRows(items, page, position, batch.hasMore, batch.next);
+    if (result.items?.length || !batch.hasMore || attempt >= 2) return result;
+    position.batch = batch.next;
+    position.skip = 0;
+  }
+}
+
+async function forumBatch(forum: string, batch: number, context: PluginInvocationContextV1) {
+  const path = "/mo/q/frs?kw=" + encodeURIComponent(forum) + "&pn=" + batch;
   const response = await requestSite(path, context, true).catch((error: unknown) => {
     if (asObject(error)?.code !== "Network") throw error;
     return requestSite(path, context, true);
@@ -740,14 +791,30 @@ async function loadForum(forum: string, page: PageRequestV1, context: PluginInvo
   }
   const info = asObject(inlineJson(html, /\bpage:\s*(?=\{"req_num":)/));
   const size = positiveInt(info?.page_size) ?? 30;
-  const offset = numberOrUndefined(info?.offset) ?? position.batch;
+  const offset = numberOrUndefined(info?.offset) ?? batch;
   const next = offset + size;
-  const hasMore = list.length > 0 && next < (positiveInt(info?.total_page) ?? 1) * size && next > position.batch;
-  return pageRows(mapThreads(list, forum, context, false, options).map(threadPost), page, position, hasMore, next);
+  const hasMore = list.length > 0 && next < (positiveInt(info?.total_page) ?? 1) * size && next > batch;
+  return { list, hasMore, next };
 }
 
 async function loadPostSearch({ query, page }: SearchRequestV1, context: PluginInvocationContextV1): Promise<PageV1<TimelineItemV1>> {
   const word = query.trim();
+  const scoped = /^(吧|精品)[:：](\S+)(?:\s+(.+))?$/.exec(word);
+  if (scoped) return loadForum(scoped[2], page, context, scoped[3], scoped[1] === "精品" ? "featured" : "reply");
+  const jump = /^楼层[:：](?:https?:\/\/tieba\.baidu\.com\/p\/)?(\d+)\s+(\d+)$/.exec(word);
+  if (jump) {
+    const index = positiveInt(jump[2]);
+    if (!index || !Number.isSafeInteger(index)) return { items: [], endReached: true };
+    const first = await loadFloors(jump[1], 0, context);
+    const size = first.pageSize ?? 30;
+    const offset = Math.floor((index - 1) / size) * size;
+    const data = offset ? await loadFloors(jump[1], offset, context) : first;
+    const floor = data.floors.find(row => row.index === index);
+    const options = await readOptions();
+    if (!floor || blockedUser(floor.author, options)) return { items: [], endReached: true };
+    const id = index === 1 ? jump[1] : replyKey(jump[1], floor.pid, offset);
+    return { items: [floorItem(floor, jump[1], id, context, options)], endReached: true };
+  }
   if (!word) return { items: [], endReached: true };
   const options = await readOptions();
   const position = pagePosition(page);
@@ -786,7 +853,7 @@ async function loadPostSearch({ query, page }: SearchRequestV1, context: PluginI
           url: TIEBA_ORIGIN + "/mo/q/frs?kw=" + encodeURIComponent(name),
           title,
           description: descriptionText ? { format: "plain", value: descriptionText } : undefined,
-          createdAt: postTime(forum.create_time),
+          createdAt: isoFromEpoch(forum.create_time) ?? new Date(0).toISOString(),
           source: { name: chinese ? "百度贴吧" : "Baidu Tieba" },
           target: {
             type: "timelinePage",
@@ -804,6 +871,51 @@ async function loadPostSearch({ query, page }: SearchRequestV1, context: PluginI
   return pageRows(posts, page, position, isTrue(data.has_more));
 }
 
+function signatureText(raw: string): string {
+  const line = stripTags(raw).replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+  const chars = Array.from(line);
+  return chars.length > 48 ? chars.slice(0, 47).join("") + "…" : line;
+}
+
+async function cachedSignatures(context: PluginInvocationContextV1): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (!flare.storage?.open) return result;
+  const snapshot = await flare.storage.open("authorIntros").read().catch(() => undefined);
+  if (!snapshot) return result;
+  const owner = context.accountId ?? "";
+  for (const raw of asArray(snapshot.values.recent)) {
+    const item = asObject(raw);
+    if (item?.owner === owner && Number(item.expires) > Date.now()) {
+      result.set(text(item.uid), text(item.intro));
+    }
+  }
+  return result;
+}
+
+async function rememberSignatures(
+  entries: { profile: ProfileV1; uid?: string }[],
+  context: PluginInvocationContextV1,
+): Promise<void> {
+  if (!flare.storage?.open) return;
+  const store = flare.storage.open("authorIntros");
+  const owner = context.accountId ?? "";
+  const now = Date.now();
+  const expires = now + 7 * 86400000;
+  const updates = new Map<string, string>();
+  for (const { profile, uid } of entries) {
+    if (uid && uid !== "0") updates.set(uid, signatureText(profile.description?.value ?? ""));
+  }
+  if (!updates.size) return;
+  const snapshot = await store.read();
+  const recent = Array.from(updates, ([uid, intro]) => ({ owner, uid, intro, expires })).filter(item => item.intro);
+  for (const raw of asArray(snapshot.values.recent)) {
+    const item = asObject(raw);
+    if (!item || Number(item.expires) <= now || (item.owner === owner && updates.has(text(item.uid)))) continue;
+    recent.push({ owner: text(item.owner), uid: text(item.uid), intro: text(item.intro), expires: Number(item.expires) });
+  }
+  await store.write({ set: { recent: recent.slice(0, 128) } }, { expectedRevision: snapshot.revision });
+}
+
 async function searchUserEntries(query: string, batch: number, context: PluginInvocationContextV1) {
   const data = await requestData("/mo/q/search/user?word=" + encodeURIComponent(query) + "&pn=" + batch, context);
   const unique = new Map<string, { profile: ProfileV1; uid?: string }>();
@@ -814,7 +926,12 @@ async function searchUserEntries(query: string, batch: number, context: PluginIn
       unique.set(user.key.id, { profile: user, uid: numericId(raw?.id ?? raw?.uid ?? raw?.user_id) });
     }
   }
-  return { entries: [...unique.values()], hasMore: isTrue(data.has_more) };
+  const entries = [...unique.values()];
+  if (entries.length && (await readOptions()).showSignatures) {
+    // C2: An unavailable or concurrently updated cache must not block opening a profile.
+    await rememberSignatures(entries, context).catch(() => undefined);
+  }
+  return { entries, hasMore: isTrue(data.has_more) };
 }
 
 async function searchUsers(query: string, batch: number, context: PluginInvocationContextV1) {
@@ -873,6 +990,7 @@ function mapThreads(
   context?: PluginInvocationContextV1,
   showChannel = true,
   options: PluginOptions = DEFAULT_OPTIONS,
+  signatures?: Map<string, string>,
 ): ThreadPreview[] {
   const chinese = isChineseLocale(context);
   const posts = new Map<string, ThreadPreview>();
@@ -887,10 +1005,16 @@ function mapThreads(
     if (matchesBlockedKeyword(title + " " + summaryData.plain, options.blockedKeywords)) continue;
     const forumInfo = asObject(thread.forum_info);
     const forumName = decodeEntities(forum ?? text(thread.forum_name ?? thread.fname ?? forumInfo?.name)).trim();
+    const user = asObject(thread.author ?? thread.user);
+    const author = mapUser(user ?? thread);
+    if (blockedUser(author, options)) continue;
+    if (options.hidePinned && isTrue(thread.is_top)) continue;
+    if (showChannel && forumName && options.blockedForums.some(name =>
+      name === forumName.toLowerCase() || name === forumName.toLowerCase() + "吧")) continue;
     const media = threadMedia(thread, tid);
     const parts = [
       title && "<b>" + replaceTiebaEmojiShortcodes(escapeHtml(title)) + "</b>",
-      summaryData.html,
+      summaryData.plain !== title && summaryData.html,
     ];
     const repliesCount = numberOrUndefined(thread.reply_num ?? thread.post_num);
     const favouritesCount = agreeCountOf(thread);
@@ -900,10 +1024,25 @@ function mapThreads(
       isTrue(thread.is_notice) ? (chinese ? "公告" : "Notice") : "",
     ].filter(Boolean);
     const badge = flags.join(" · ");
+    const level = options.showLevels && positiveInt(user?.level_id);
+    const uid = numericId(user?.uid ?? user?.id ?? user?.user_id ?? thread.uid);
+    const intro = options.showSignatures && (user?.intro != null
+      ? signatureText(text(user.intro)) : uid && signatures?.get(uid));
+    const views = positiveInt(thread.view_num);
+    const viewLabel = views ? (chinese ? views + " 次浏览" : views + (views === 1 ? " view" : " views")) : "";
+    const subtitle = showChannel && forumName ? forumName + "吧" : [
+      isTrue(user?.is_bawu) && (chinese ? "吧务" : "Mod"),
+      level && "Lv." + level,
+      intro && intro !== author?.displayName ? intro : viewLabel,
+    ].filter(Boolean).join(" · ");
     const badgeIcon: HostIconV1 = isTrue(thread.is_top) || isTrue(thread.is_good) ? "Featured" : "Info";
     const post = {
-      key: key(tid),
-      author: mapUser(thread.author ?? thread.user ?? thread),
+      key: key((showChannel ? "feed:" : "forum:") + tid),
+      target: { type: "post", key: key(tid) },
+      mediaClickPolicy: "openMedia",
+      author,
+      // Missing subtitles fall back to @handle@host in Flare.
+      authorSubtitle: subtitle,
       createdAt: postTime(thread.create_time ?? thread.time ?? thread.last_time_int),
       content: { format: "html", value: parts.filter(Boolean).join("<br>") || " " },
       detailType: "post",
@@ -912,7 +1051,6 @@ function mapThreads(
       repliesCount,
       favouritesCount,
       actions: readOnlyPostActions(favouritesCount, repliesCount),
-      sourceChannel: showChannel ? forumChannel(forumName, thread.forum_id ?? thread.fid ?? forumInfo?.id) : undefined,
       sourceLanguages: LANGUAGE,
     } as PostV1;
     posts.set(tid, {
@@ -935,7 +1073,7 @@ function threadPost({ post, badge, badgeIcon }: ThreadPreview): TimelineItemV1 {
         createdAt: post.createdAt,
         icon: badgeIcon ?? "Info",
         text: badge,
-        target: { type: "post", key: post.key },
+        target: post.target ?? { type: "post", key: post.key },
       },
     },
   };
@@ -971,7 +1109,7 @@ function threadMedia(thread: JsonObject, tid: string): MediaV1[] {
   }
   const picture = httpsUrl(text(thread.pic_url));
   if (!media.length && picture) media.push({ id: tid + "-m0", type: "image", url: picture });
-  return media.slice(0, 9);
+  return media.slice(0, 100);
 }
 
 function portraitIdOf(portrait: string): string | undefined {
@@ -1024,7 +1162,7 @@ async function loadPostDetail(id: string, context: PluginInvocationContextV1): P
   if (ref.pid && ref.parent) {
     const page = await loadSubfloors(ref.tid, ref.parent.pid, ref.offset ?? 0, context);
     const floor = page.floors.find(({ pid }) => pid === ref.pid);
-    if (floor) return mapFloor(floor, ref.tid, id, ref.parent, undefined, context);
+    if (floor) return mapFloor(floor, ref.tid, id, ref.parent, undefined, context, (await readOptions()).showLevels);
     fail("NotFound", "error.subfloorNotFound", "Reply not found");
   }
   let offset = ref.offset ?? 0;
@@ -1065,7 +1203,7 @@ async function mapMainPost(
   context: PluginInvocationContextV1,
 ): Promise<PostV1> {
   const options = await readOptions();
-  const post = mapFloor(floor, tid, id, undefined, forum, context);
+  const post = mapFloor(floor, tid, id, undefined, forum, context, options.showLevels);
   const finalReplies = repliesCount ?? floor.repliesCount;
   if (finalReplies !== undefined) post.repliesCount = finalReplies;
   const likes = favouritesCount ?? floor.favouritesCount;
@@ -1073,7 +1211,7 @@ async function mapMainPost(
   post.actions = readOnlyPostActions(likes, finalReplies);
   if (options.loadOriginalImages && floor.media.some(({ type }) => type === "image" || type === "gif")) {
     const originals = await loadOriginalImages(tid, floor.pid, context).catch(() => []);
-    if (originals.length) post.media = [...originals, ...floor.media.filter(({ type }) => type === "video")];
+    if (originals.length) post.media = mergeAlbum(floor.media, originals);
   }
   return post;
 }
@@ -1135,6 +1273,35 @@ async function loadSubfloors(tid: string, parent: string, offset: number, contex
   };
 }
 
+function mergeAlbum(media: MediaV1[], originals: MediaV1[]): MediaV1[] {
+  const name = (url: string) => url.split(/[?#]/)[0].split("/").pop()?.toLowerCase();
+  const remaining = new Set(originals);
+  const photos = media.filter(item => item.type !== "video");
+  const matched = new Map<MediaV1, MediaV1>();
+  for (const photo of photos) {
+    const match = originals.find(item => remaining.has(item) &&
+      (name(photo.url) === name(item.url) || (item.previewUrl && name(photo.url) === name(item.previewUrl))));
+    if (match) {
+      matched.set(photo, match);
+      remaining.delete(match);
+    }
+  }
+  // C2: Partial albums must never displace unrelated photos.
+  const ordered = [...remaining];
+  const complete = photos.length === originals.length;
+  const result = media.map(item => {
+    if (item.type === "video") return item;
+    const original = matched.get(item) ?? (complete ? ordered.shift() : undefined);
+    if (!original) return item;
+    remaining.delete(original);
+    return { ...original, id: item.id, previewUrl: original.previewUrl ?? item.url, description: item.description };
+  });
+  if (originals.length >= photos.length) {
+    for (const photo of remaining) result.push({ ...photo, id: "album-" + result.length });
+  }
+  return result.slice(0, 100);
+}
+
 async function loadOriginalImages(tid: string, pid: string, context: PluginInvocationContextV1): Promise<MediaV1[]> {
   const data = await requestData("/photo/bw/picture/guide?tid=" + tid, context);
   return Object.values(asObject(data.pic_list) ?? {}).flatMap((value) => {
@@ -1152,7 +1319,7 @@ async function loadOriginalImages(tid: string, pid: string, context: PluginInvoc
       width: positiveInt(original?.width),
       height: positiveInt(original?.height),
     }];
-  }).slice(0, 9);
+  });
 }
 
 function nextFloorOffset(page: JsonObject | undefined, requested: number): number | undefined {
@@ -1317,14 +1484,14 @@ function floorItem(
   tid: string,
   id: string,
   context: PluginInvocationContextV1,
-  showSubfloorPreviews = true,
+  options: PluginOptions,
 ): TimelineItemV1 {
-  const post = { ...mapFloor(floor, tid, id, undefined, undefined, context), replyTo: undefined };
+  const post = { ...mapFloor(floor, tid, id, undefined, undefined, context, options.showLevels), replyTo: undefined };
   const count = floor.repliesCount;
-  if (!showSubfloorPreviews || !post.target || !count) return { type: "post", post };
+  if (!post.target || !count) return { type: "post", post };
 
   const chinese = isChineseLocale(context);
-  const previewItems: PostV1[] = (floor.subfloorPreviews ?? []).slice(0, 2).map((sub, idx) => {
+  const previewItems: PostV1[] = (options.showSubfloorPreviews ? floor.subfloorPreviews ?? [] : []).filter(sub => !blockedUser(sub.author, options)).slice(0, 2).map((sub, idx) => {
     const fallbackName = chinese ? "贴吧用户" : "Tieba user";
     const author = sub.author ?? {
       key: key("subfloor-author:" + id + ":" + idx),
@@ -1368,15 +1535,17 @@ function mapFloor(
   parent?: ParentFloor,
   forum?: string,
   context?: PluginInvocationContextV1,
+  showLevels = true,
 ): PostV1 {
   const thread = !postRef(id)?.pid;
   const chinese = isChineseLocale(context);
   const title = thread && floor.title ? "<b>" + replaceTiebaEmojiShortcodes(escapeHtml(floor.title)) + "</b><br>" : "";
   const authorSubtitle = [
+    thread && forum ? forum + "吧" : "",
     !parent && floor.index > 1 ? (chinese ? floor.index + "楼" : "#" + floor.index) : "",
     floor.isLz ? (chinese ? "楼主" : "OP") : "",
     floor.isBawu ? (chinese ? "吧务" : "Mod") : "",
-    floor.level ? "Lv." + floor.level : "",
+    showLevels && floor.level ? "Lv." + floor.level : "",
   ].filter(Boolean).join(" · ");
   const hasThread = !thread && !parent && !id.startsWith("replies:") && floor.repliesCount;
   const target: NavigationTargetV1 | undefined = hasThread
@@ -1397,7 +1566,6 @@ function mapFloor(
     repliesCount: floor.repliesCount,
     favouritesCount: floor.favouritesCount,
     actions: readOnlyPostActions(floor.favouritesCount, floor.repliesCount),
-    sourceChannel: forumChannel(forum ?? ""),
     sourceLanguages: LANGUAGE,
   } as PostV1;
 }
@@ -1502,7 +1670,7 @@ function floorMedia(html: string, pid: string): MediaV1[] {
       width: positiveInt(attribute(tag, "width")),
       height: positiveInt(attribute(tag, "height")),
     });
-    if (items.length === 9) break;
+    if (items.length === 100) break;
   }
   return items;
 }
@@ -1742,7 +1910,7 @@ function pageRows<T>(
 type ParentFloor = { pid: string; key: string; offset: number };
 
 function postRef(id: string): { tid: string; pid?: string; offset?: number; parent?: ParentFloor; seeLz?: boolean } | undefined {
-  const thread = /^t?(\d+)$/.exec(id);
+  const thread = /^(?:t|feed:|forum:)?(\d+)$/.exec(id);
   if (thread) return { tid: thread[1] };
   const reply = /^(?:replies:)?p(\d+)_(\d+)(?:_(\d+)(?:_(\d+)_(\d+))?)?(_lz)?$/.exec(id);
   if (!reply) return undefined;
@@ -1769,10 +1937,6 @@ function key(id: string): EntityKeyV1 {
 
 function threadUrl(tid: string): string {
   return TIEBA_ORIGIN + "/p/" + tid;
-}
-
-function forumChannel(name: string, id?: unknown): PostV1["sourceChannel"] {
-  return name ? { id: numericId(id) ?? name, name: name + "吧" } : undefined;
 }
 
 function httpsUrl(value: string): string | undefined {
@@ -1871,19 +2035,6 @@ async function readCredentialSnapshot(): Promise<{ value: JsonValue; revision?: 
   }
 }
 
-async function replaceCredentialOptimistic(value: JsonValue, revision?: string): Promise<void> {
-  if (revision) {
-    const replaced = await flare.credential.replace(value, { expectedRevision: revision });
-    if (replaced) return;
-    const latest = await readCredentialSnapshot();
-    if (latest.revision) {
-      await flare.credential.replace(value, { expectedRevision: latest.revision });
-      return;
-    }
-  }
-  await flare.credential.replace(value);
-}
-
 async function syncResponseCookies(
   headers: Record<string, string[]>,
   context: PluginInvocationContextV1,
@@ -1927,13 +2078,14 @@ async function readOptions(): Promise<PluginOptions> {
   try {
     const snapshot = await flare.storage.open("options").read();
     const values = asObject(snapshot?.values) ?? {};
-    const rawKeywords = text(values.blockedKeywords);
-    const blockedKeywords = rawKeywords
-      .split(/[\r\n,，]+/)
-      .map((item) => item.trim().toLowerCase())
-      .filter(Boolean)
-      .slice(0, 64);
+    const blockedKeywords = splitBlockList(values.blockedKeywords);
     return {
+      hidePinned: values.hidePinned === true,
+      showLevels: values.showLevels !== false,
+      showSignatures: values.showSignatures !== false,
+      blockedForums: splitBlockList(values.blockedForums),
+      blockedUsers: splitBlockList(values.blockedUsers),
+      forumSort: values.forumSort === "new" || values.forumSort === "featured" ? values.forumSort : "reply",
       hideAds: typeof values.hideAds === "boolean" ? values.hideAds : DEFAULT_OPTIONS.hideAds,
       defaultThreadOrder: values.defaultThreadOrder === "desc" ? "desc" : "asc",
       loadOriginalImages: typeof values.loadOriginalImages === "boolean"
@@ -1947,6 +2099,16 @@ async function readOptions(): Promise<PluginOptions> {
   } catch {
     return DEFAULT_OPTIONS;
   }
+}
+
+function splitBlockList(raw: unknown): string[] {
+  return text(raw).split(/[\r\n,，]+/).map(item => item.trim().toLowerCase()).filter(Boolean);
+}
+
+function blockedUser(author: ProfileV1 | undefined, options: PluginOptions): boolean {
+  return Boolean(author && [author.key.id, author.handle, author.displayName].some(
+    value => value && options.blockedUsers.includes(value.toLowerCase()),
+  ));
 }
 
 function matchesBlockedKeyword(source: string, keywords: string[]): boolean {
@@ -2103,7 +2265,7 @@ function isChineseLocale(context?: PluginInvocationContextV1): boolean {
 }
 
 function postTime(value?: unknown): string {
-  return isoFromEpoch(value) ?? new Date().toISOString();
+  return isoFromEpoch(value) ?? "-100001-12-31T23:59:59.999999999Z";
 }
 function numberOrUndefined(value: unknown): number | undefined {
   const parsed =
@@ -2122,7 +2284,7 @@ function isoFromEpoch(value: unknown): string | undefined {
       : typeof value === "string" && /^\d+$/.test(value)
         ? Number(value)
         : NaN;
-  const date = new Date(parsed * 1000);
+  const date = new Date(parsed > 1e12 ? parsed : parsed * 1000);
   return parsed > 0 && Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 

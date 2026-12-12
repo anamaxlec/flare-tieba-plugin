@@ -1,4 +1,5 @@
 {
+  "error.accountMismatch": "请使用原账号完成验证",
   "plugin.name": "贴吧",
   "plugin.description": "百度贴吧：逛吧、看帖、看楼中楼",
   "platform.name": "贴吧",

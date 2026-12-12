@@ -1,4 +1,5 @@
 {
+  "error.accountMismatch": "Verify the original account to continue",
   "plugin.name": "Tieba",
   "plugin.description": "Read Baidu Tieba forums, threads and replies in Flare",
   "platform.name": "Tieba",
