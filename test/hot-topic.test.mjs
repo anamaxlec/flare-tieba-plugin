@@ -201,7 +201,7 @@ test("tabCatalog assigns unique deterministic fallback ids when forum_id is abse
         no: 0,
         data: {
           recomm_forum: [
-            { forum_name: "数码 &amp; 硬件" },
+            { forum_name: "数码 &amp; 硬件", avatar: "http://tiebapic.baidu.com/a.jpg?x=1&amp;y=2" },
             { forum_name: "显卡" },
           ],
         },
@@ -214,6 +214,33 @@ test("tabCatalog assigns unique deterministic fallback ids when forum_id is abse
   assert.equal(timelines.length, 2);
   assert.notEqual(timelines[0].id, timelines[1].id);
   assert.equal(timelines[0].parameters.kw, "数码 & 硬件");
+  assert.equal(timelines[0].iconUrl, "https://tiebapic.baidu.com/a.jpg?x=1&y=2");
+  assert.equal(timelines[1].iconUrl, undefined);
+  assert.equal(timelines[1].icon, "List");
+});
+
+test("C2: followed tabs keep their keys and reuse home icons without per-forum requests", async () => {
+  const origin = "https://tieba.baidu.com";
+  const calls = [];
+  const plugin = loadTiebaPlugin(async ({ url }) => {
+    calls.push(new URL(url).pathname);
+    const body = calls.length === 1 ? { no: 0, data: {
+      like_forum: { list: [{ name: "手机", avatar: "//imgsa.baidu.com/a.jpg" }] },
+      recomm_forum: [{ name: "手机" }, { name: "摄影", avatar: "https://user@imgsa.baidu.com/unsafe" }],
+    } } : { error_code: 0, like_forum: [
+      { name: "手机", id: 8 }, { name: "音乐", id: 9, avatar: "https://tiebapic.baidu.com/b.jpg" },
+    ] };
+    return { status: 200, headers: {}, body: JSON.stringify(body) };
+  }, { credential: { cookies: [{ name: "BDUSS", value: "fixture" }] } });
+  const result = await plugin.capabilities.tabCatalog.page({ direction: "refresh", limit: 20, parameters: {} },
+    { scope: "account", credentialAvailable: true, origin, accountId: "123" });
+  assert.deepEqual(calls, ["/mg/o/getForumHome", "/c/f/forum/forumGuide"]);
+  const [liked, recommended] = result.items;
+  assert.equal(liked.timelines.items[0].id, "forum-8");
+  assert.equal(liked.timelines.items[0].iconUrl, "https://imgsa.baidu.com/a.jpg");
+  assert.equal(liked.timelines.items[1].iconUrl, "https://tiebapic.baidu.com/b.jpg");
+  assert.equal(recommended.timelines.items.length, 1);
+  assert.equal(recommended.timelines.items[0].iconUrl, undefined);
 });
 
 test("floors sanitize HTML links, decode entities, parse relative times, and paginate from pn=0", async () => {

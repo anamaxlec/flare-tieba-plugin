@@ -703,10 +703,10 @@
     const homeFollowed = asArray(asObject(data.like_forum)?.list ?? data.like_forum);
     const guide = await loadForumGuide(context, session).catch(() => void 0);
     const completeGuide = guide && guide.rows.length < 200 && !guide.hasMore && guide.rows.length >= homeFollowed.length;
-    if (completeGuide) return forumCatalog(guide.rows, recommended);
+    if (completeGuide) return forumCatalog(guide.rows, recommended, void 0, homeFollowed);
     const paged = await loadFollowedPage(1, context, session).catch(() => void 0);
-    if (paged && (paged.rows.length || paged.next)) return forumCatalog(paged.rows, recommended, paged.next);
-    return forumCatalog(guide?.rows.length ? guide.rows : homeFollowed, recommended);
+    if (paged && (paged.rows.length || paged.next)) return forumCatalog(paged.rows, recommended, paged.next, homeFollowed);
+    return forumCatalog(guide?.rows.length ? guide.rows : homeFollowed, recommended, void 0, homeFollowed);
   }
   async function loadForumGuide(context, session) {
     const response = await hostRequest(context.origin + FORUM_GUIDE_PATH, session, false, {
@@ -760,7 +760,20 @@
     }
     return "forum-name-" + h1.toString(36) + "-" + h2.toString(36);
   }
-  function forumCatalog(followed, recommended, cursor) {
+  function forumIcon(forum) {
+    for (const value of [forum?.avatar, forum?.avatar_url, forum?.forum_avatar, forum?.avatarUrl]) {
+      const url = httpsUrl(text(value));
+      if (url && /^https:\/\/(?:[a-z0-9-]+\.)*(?:baidu\.com|bdimg\.com|bdstatic\.com)\//i.test(url)) return url;
+    }
+  }
+  function forumCatalog(followed, recommended, cursor, home = []) {
+    const icons = /* @__PURE__ */ new Map();
+    for (const value of [...recommended, ...home]) {
+      const forum = asObject(value);
+      const name = decodeEntities(text(forum?.forum_name ?? forum?.name)).trim();
+      const url = forumIcon(forum);
+      if (name && url) icons.set(name, url);
+    }
     const seen = /* @__PURE__ */ new Set();
     const sections = [];
     for (const [id, title, forums] of [
@@ -776,6 +789,7 @@
         const forumId = numericId(forum?.forum_id ?? forum?.id);
         items.push({
           id: forumTimelineId(name, forumId),
+          iconUrl: forumIcon(forum) ?? icons.get(name),
           title: { value: name + "\u5427" },
           icon: "List",
           parameters: { kw: name }

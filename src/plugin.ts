@@ -509,11 +509,11 @@ async function loadCatalog(page: PageRequestV1, context: PluginInvocationContext
   const homeFollowed = asArray(asObject(data.like_forum)?.list ?? data.like_forum);
   const guide = await loadForumGuide(context, session).catch(() => undefined);
   const completeGuide = guide && guide.rows.length < 200 && !guide.hasMore && guide.rows.length >= homeFollowed.length;
-  if (completeGuide) return forumCatalog(guide.rows, recommended);
+  if (completeGuide) return forumCatalog(guide.rows, recommended, undefined, homeFollowed);
 
   const paged = await loadFollowedPage(1, context, session).catch(() => undefined);
-  if (paged && (paged.rows.length || paged.next)) return forumCatalog(paged.rows, recommended, paged.next);
-  return forumCatalog(guide?.rows.length ? guide.rows : homeFollowed, recommended);
+  if (paged && (paged.rows.length || paged.next)) return forumCatalog(paged.rows, recommended, paged.next, homeFollowed);
+  return forumCatalog(guide?.rows.length ? guide.rows : homeFollowed, recommended, undefined, homeFollowed);
 }
 
 async function loadForumGuide(context: PluginInvocationContextV1, session: TiebaSession) {
@@ -572,14 +572,28 @@ function forumTimelineId(name: string, forumId?: string): string {
   return "forum-name-" + h1.toString(36) + "-" + h2.toString(36);
 }
 
-function forumCatalog(followed: unknown[], recommended: unknown[], cursor?: string): PageV1<TimelineSectionV1> {
+function forumIcon(forum?: JsonObject): string | undefined {
+  for (const value of [forum?.avatar, forum?.avatar_url, forum?.forum_avatar, forum?.avatarUrl]) {
+    const url = httpsUrl(text(value));
+    if (url && /^https:\/\/(?:[a-z0-9-]+\.)*(?:baidu\.com|bdimg\.com|bdstatic\.com)\//i.test(url)) return url;
+  }
+}
+
+function forumCatalog(followed: unknown[], recommended: unknown[], cursor?: string, home: unknown[] = []): PageV1<TimelineSectionV1> {
+  const icons = new Map<string, string>();
+  for (const value of [...recommended, ...home]) {
+    const forum = asObject(value);
+    const name = decodeEntities(text(forum?.forum_name ?? forum?.name)).trim();
+    const url = forumIcon(forum);
+    if (name && url) icons.set(name, url);
+  }
   const seen = new Set<string>();
   const sections: TimelineSectionV1[] = [];
   for (const [id, title, forums] of [
     ["liked", { key: "catalog.followed", fallback: "Followed forums" }, followed],
     ["recommended", { key: "catalog.recommended", fallback: "Recommended forums" }, recommended],
   ] as const) {
-    const items: TimelineDescriptorV1[] = [];
+    const items: (TimelineDescriptorV1 & { iconUrl?: string })[] = [];
     for (const value of forums) {
       const forum = asObject(value);
       const name = decodeEntities(text(forum?.forum_name ?? forum?.name)).trim();
@@ -588,6 +602,7 @@ function forumCatalog(followed: unknown[], recommended: unknown[], cursor?: stri
       const forumId = numericId(forum?.forum_id ?? forum?.id);
       items.push({
         id: forumTimelineId(name, forumId),
+        iconUrl: forumIcon(forum) ?? icons.get(name),
         title: { value: name + "吧" },
         icon: "List",
         parameters: { kw: name },
